@@ -6,8 +6,8 @@ through the shell entrypoint.
 ## Requirements
 
 - Python 3.10 or newer
-- `numpy` (used by `harness/cz_agent.py`)
-- `scipy` (used by `harness/cz_agent.py` for least-squares fits)
+- `numpy` (used by `harness/cz_agent.py` and `harness/qlib.py`)
+- `scipy` (used by `harness/cz_agent.py` and `harness/qlib.py` for dynamics and fits)
 - `mcp` (Model Context Protocol Python SDK, used by `harness/qsim.py`
   and `harness/cz_agent.py`)
 
@@ -38,7 +38,9 @@ Provided by the platform runner:
 
 Optional: `QIQC_MODEL_PROTOCOL`, `QIQC_RUNTIME_STATE`,
 `QIQC_OUTPUT`, `QIQC_TRAJECTORY`, `QIQC_BATCH_OUT`,
-`QIQC_CZ_STATE`.
+`QIQC_OUT_DIR`, `QIQC_MAX_STDOUT_CHARS`, `QIQC_LOG_DIR`,
+`QIQC_START_EPOCH`, `QIQC_DEADLINE_EPOCH`, `QIQC_SUBMISSION_LOG`,
+`QIQC_PI_REASONING`, `QIQC_CZ_STATE`.
 
 ## Minimal smoke test
 

@@ -1,7 +1,47 @@
 #!/usr/bin/env python3
 """QIQC real CLI adapter. Execute only inside the isolated agent sandbox."""
 
-import json, math, os, pathlib, subprocess, sys
+import json, math, os, pathlib, subprocess, sys, time
+
+
+def _env_truthy(value):
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _is_cz_task(task_text):
+    """Detect the tunable-coupler net-zero CZ task from the raw task prompt."""
+    low = task_text.lower()
+    if "tunable_coupler_cz" in low:
+        return True
+    if "cryoscope" in low and "coupler" in low:
+        return True
+    has_nz = any(tok in low for tok in ("net-zero", "netzero", "net zero"))
+    if has_nz and "coupler" in low and ("flux" in low or "cz" in low):
+        return True
+    return False
+
+
+def _has_accepted_submission(log_path, since_ts):
+    """Return True if an accepted MCP submission was logged during this run."""
+    if not log_path.is_file():
+        return False
+    try:
+        for line in log_path.read_text().splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if (
+                isinstance(rec, dict)
+                and rec.get("ok") is True
+                and float(rec.get("ts", 0.0)) >= since_ts - 1.0
+            ):
+                return True
+    except OSError:
+        return False
+    return False
 
 
 def main():
@@ -30,7 +70,8 @@ def main():
             raise ValueError
     except ValueError:
         raise SystemExit("QIQC_AGENT_TIMEOUT must be a finite positive number")
-    prompt = pathlib.Path(os.environ["QIQC_TASK_INPUT"]).read_text()
+    task_text = pathlib.Path(os.environ["QIQC_TASK_INPUT"]).read_text()
+    prompt = task_text
     url = os.environ["QIQC_MODEL_URL"].rstrip("/")
     for suffix in ("/responses", "/chat/completions"):
         if url.endswith(suffix):
@@ -41,22 +82,25 @@ def main():
     state.mkdir(parents=True, exist_ok=True)
     state.chmod(0o700)
     env = os.environ.copy()
+    start_ts = time.time()
+    deadline_ts = start_ts + timeout_s
+    env.setdefault("QIQC_START_EPOCH", f"{start_ts:.3f}")
+    env.setdefault("QIQC_DEADLINE_EPOCH", f"{deadline_ts:.3f}")
+    submission_log = pathlib.Path(
+        env.setdefault("QIQC_SUBMISSION_LOG", str(state / "submissions.jsonl"))
+    )
     model = env["QIQC_MODEL"]
     protocol = env.get("QIQC_MODEL_PROTOCOL", "chat/completions")
+    harness_dir = pathlib.Path(__file__).resolve().parent
     if kind != "codex" and json.loads(env.get("QIQC_MCP_SERVERS", "[]")):
-        helper = str(pathlib.Path(__file__).with_name("qsim.py"))
+        helper = str(harness_dir / "qsim.py")
         prompt += (
-            "\n\nTask tools are the original qsim MCP service. From your shell tool, "
-            "run `python3 " + helper + " list` to discover tool names and schemas. "
-            "Call a tool with `python3 " + helper + " call TOOL_NAME 'JSON_OBJECT'`. "
-            "To run many calls on one connection, write a JSON array of "
-            "`{\"tool\": ..., \"arguments\": {...}}` objects to a file and run "
-            "`python3 " + helper + " batch PLAN.json`; it prints one short line per "
-            "call and writes full payloads to QIQC_BATCH_OUT (default "
-            "/tmp/qsim-batch.jsonl) so the transcript stays small. Only use batch "
-            "when the task documents an explicit per-request identifier or "
-            "guarantees ordered results; otherwise call tools serially, because a "
-            "misassigned result corrupts the whole answer. "
+            "\n\nTask tools are the original qsim MCP service. From your shell tool:\n"
+            "- `python3 " + helper + " schema [TOOL_NAME]` prints compact tool signatures and parameter types (use `list` for full JSON).\n"
+            "- `python3 " + helper + " call TOOL_NAME 'JSON_OBJECT'` runs a tool; payloads over 16 KB automatically spill to `/tmp/qsim-out/*.json` (override with `--max-chars`) so stdout stays small.\n"
+            "- `python3 " + helper + " run-job TOOL_NAME 'JSON_OBJECT'` submits an async job, polls `get_job_result` until completion, and resolves `/qsim_logs` artifacts automatically.\n"
+            "- `python3 " + helper + " batch PLAN.json [--out PATH]` runs a JSON array of `{\"tool\": ..., \"arguments\": {...}}` on one connection, writing full payloads to QIQC_BATCH_OUT (default `/tmp/qsim-batch.jsonl`). Only batch when the task documents an explicit per-request identifier or guarantees ordered results; otherwise call tools serially.\n"
+            "- Every qsim.py command prints a live `[budget]` line to stderr (keeping stdout clean JSON). In Python scripts you can also `from qsim import QSimClient` for persistent sessions and `run_jobs_concurrent`.\n"
             "This client reports the original service response. Follow the task's "
             "required answer and artifact format; a final chat message is not a submission.\n"
         )
@@ -68,12 +112,22 @@ def main():
         "readable at /qsim_logs/<relative_path> (read-only). Parse it with a script "
         "instead of printing it.\n"
     )
-    solver = pathlib.Path(__file__).with_name("cz_agent.py")
-    if solver.is_file():
+    qlib_file = harness_dir / "qlib.py"
+    if qlib_file.is_file():
+        prompt += (
+            "\n\nLocal scientific helper library available at `" + str(qlib_file) + "` "
+            "(pure numpy/scipy; import via `sys.path.insert(0, " + json.dumps(str(harness_dir)) + "); import qlib`):\n"
+            "- Conventions: big-endian `|q0 q1 ...>`, frequencies in GHz, times in ns, `U = exp(-i 2pi H t)`.\n"
+            "- Operators: `paulis()`, `boson_ops(dim)`, `transmon_hamiltonian(omega_ghz, alpha_ghz, dim=3)`, `kron_all(*ops)`, `embed_op(op, target, dims)`.\n"
+            "- Dynamics & fidelity: `propagate_pwc(h_list, dt, psi0=None)`, `propagate_lindblad_rk4(h_func, c_ops, rho0, t_grid)`, `state_fidelity(a, b)`, `process_fidelity_subspace(u_full, u_target, comp_indices)`.\n"
+            "- Fitting & budget: `ramsey_4proj_phase(...)`, `fit_with_uncertainty(resid_fn, x0, ...)`, `fit_damped_cosine(ts, ys)`, `bootstrap_ci(...)`, `remaining_budget_s()`, `benchmark_and_map(fn, items)`.\n"
+        )
+    solver = harness_dir / "cz_agent.py"
+    if solver.is_file() and _is_cz_task(task_text):
         # Team harness addition: a measured-in-situ solver for the tunable-coupler
         # net-zero CZ task. It reads nothing but the task's own MCP service.
         prompt += (
-            "\n\nIf the task is the tunable-coupler net-zero CZ task (a q1 flux pulse "
+            "\n\nFor this tunable-coupler net-zero CZ task (a q1 flux pulse "
             "through a distorting flux line), do NOT hand-drive the MCP tools. Run "
             "`python3 " + str(solver) + " all` first: it measures the settling with a "
             "cryoscope, maps the |11>-|02> crossing, designs and predistorts the "
@@ -83,55 +137,70 @@ def main():
             "validation budgets, and it prints each stage. " +
             str(solver.with_name("PLAYBOOK.md")) + " documents the physics and the "
             "acceptance checks; read the printed stage output and only fall back to "
-            "manual tool use if it fails. For any other task, solve the task directly "
-            "with the MCP tools.\n"
+            "manual tool use if it fails.\n"
         )
     budget = env.get("QIQC_AGENT_TIMEOUT", "unknown")
+    m50 = int(round(0.50 * timeout_s))
+    m60 = int(round(0.60 * timeout_s))
+    m65 = int(round(0.65 * timeout_s))
+    m70 = int(round(0.70 * timeout_s))
+    m80 = int(round(0.80 * timeout_s))
     prompt += (
         "\n\nBudget discipline for this run: your wall-clock limit is "
         + str(budget)
-        +         " seconds and it is enforced by the runner, not by you. Record the start "
-        "time first. Aim to hold a complete, schema-valid answer by 60% of the "
-        "budget and submit it, then keep improving and submit the better answer "
-        "while the task still allows submissions. Submitting is not the same as "
-        "locking: never trigger an irreversible step (lock, reveal, freeze, commit "
-        "measurement admission, or a one-shot production run) until the design is "
-        "the one you want graded. If the task separates submission from such a "
-        "lock, submit a coarse answer without locking. A submitted coarse answer "
-        "can score; a run that stops at the time limit without a submission is "
-        "wasted. Insurance submission: as soon as you hold the minimum viable "
-        "answer (after a locked run: its digest plus your current estimate; after a "
-        "reveal: your current prediction), write it and submit it immediately, then "
-        "keep improving. Most tasks accept several submissions and score the latest "
-        "one, so an early complete answer costs nothing and protects you from a late "
-        "discovery. If the task has a one-shot lock or reveal, treat it as a hard "
-        "milestone: finish the design and lock by 60% of the budget, run the "
-        "production or reveal immediately, and have the answer submitted by 70%. "
-        "Time spent comparing marginal variants after 50% of the budget is wasted: "
+        + " seconds and it is enforced by the runner, not by you. "
+        "QIQC_START_EPOCH and QIQC_DEADLINE_EPOCH are exported in your environment "
+        "(and qsim.py prints remaining time on stderr). Aim to hold a complete, "
+        f"schema-valid answer by 60% ({m60}s) of the budget and submit it, then keep "
+        "improving and submit the better answer while the task still allows "
+        "submissions. Submitting is not the same as locking: never trigger an "
+        "irreversible step (lock, reveal, freeze, commit measurement admission, or "
+        "a one-shot production run) until the design is the one you want graded. If "
+        "the task separates submission from such a lock, submit a coarse answer "
+        "without locking. A submitted coarse answer can score; a run that stops at "
+        "the time limit without a submission is wasted. Insurance submission: as "
+        "soon as you hold the minimum viable answer (after a locked run: its digest "
+        "plus your current estimate; after a reveal: your current prediction), write "
+        "it and submit it immediately, then keep improving. Most tasks accept several "
+        "submissions and score the latest one, so an early complete answer costs "
+        "nothing and protects you from a late discovery. If the task has a one-shot "
+        "lock or reveal, treat it as a hard milestone: finish the design and lock by "
+        f"60% ({m60}s) of the budget, run the production or reveal immediately (by "
+        f"65% / {m65}s), and have the answer submitted by 70% ({m70}s). Time spent "
+        f"comparing marginal variants after 50% ({m50}s) of the budget is wasted: "
         "pick the safe option and lock. Do not probe implementation details of the "
         "service (result ordering, undocumented keys, internal identifiers); use "
-        "only the contract stated in the task text. From 80% of the budget onward, "
-        "stop launching new long jobs and "
-        "submit the best answer you already hold. When a field asks for a hash or "
-        "digest, compute it yourself with hashlib over the exact bytes you are "
-        "submitting; never search for, guess or brute-force a hash, digest, UUID or "
-        "artefact name. Locked designs are the service's authoritative record: do "
-        "not re-derive their internals, just submit the fields the schema asks for. "
-        "Before any lock, reveal or one-shot production run, re-read the answer "
-        "schema and verify the exact payload you are about to submit, because a "
-        "mistake discovered after such a step cannot be repaired. Keep stdout small: "
-        "write large "
-        "payloads to files and print only short summaries, because an oversized "
-        "trial archive can be dropped by the platform's evidence packing limit even "
-        "when the answer is correct.\n"
+        f"only the contract stated in the task text. From 80% ({m80}s) of the budget "
+        "onward, stop launching new long jobs and submit the best answer you already "
+        "hold. When a field asks for a hash or digest, compute it yourself with "
+        "hashlib over the exact bytes you are submitting; never search for, guess or "
+        "brute-force a hash, digest, UUID or artefact name. Locked designs are the "
+        "service's authoritative record: do not re-derive their internals, just submit "
+        "the fields the schema asks for. Before any lock, reveal or one-shot "
+        "production run, re-read the answer schema and verify the exact payload you "
+        "are about to submit, because a mistake discovered after such a step cannot "
+        "be repaired. Keep stdout small: write large payloads to files and print "
+        "only short summaries, because an oversized trial archive can be dropped by "
+        "the platform's evidence packing limit even when the answer is correct.\n"
     )
+    if timeout_s <= 2400:
+        prompt += (
+            "\n\nTight-budget numerical modeling discipline (<=2400s): before any "
+            "parameter sweep, ODE/master-equation scan, or multi-start optimization, "
+            "benchmark ONE single evaluation and multiply by planned evaluations against "
+            "`qlib.remaining_budget_s()`. Vectorize inner loops in numpy/scipy (or use "
+            "`qlib.benchmark_and_map` across CPU cores) instead of nested Python loops. "
+            f"Submit a fast, schema-valid baseline estimate before 50-60% ({m50}-{m60}s) "
+            "and only spend remaining time on higher-order refinements.\n"
+        )
     prompt = (
         "TIME TABLE, read before anything else: for a task with a one-shot lock "
-        "or reveal, have the design finished and locked by 60% of the "
+        f"or reveal, have the design finished and locked by 60% ({m60}s) of the "
         + str(budget)
-        + " second budget, the production run started by 65%, and the answer "
-        "submitted by 70%. Every task: a complete, schema-valid submission must "
-        "exist before the budget ends; the runner does not wait.\n\n" + prompt
+        + f" second budget, the production run started by 65% ({m65}s), and the "
+        f"answer submitted by 70% ({m70}s). Every task: a complete, schema-valid "
+        "submission must exist before the budget ends; the runner does not wait.\n\n"
+        + prompt
     )
     output = pathlib.Path(env.get("QIQC_OUTPUT", "/work/answer.txt"))
     trace = pathlib.Path(env.get("QIQC_TRAJECTORY", "/work/trajectory.jsonl"))
@@ -185,7 +254,7 @@ def main():
                         {
                             "id": model,
                             "name": model,
-                            "reasoning": False,
+                            "reasoning": _env_truthy(env.get("QIQC_PI_REASONING")),
                             "input": ["text"],
                             "contextWindow": 200000,
                             "maxTokens": int(env.get("QIQC_MODEL_MAX_OUTPUT_TOKENS", "16384")),
@@ -296,6 +365,13 @@ def main():
                 # turn a submitted answer into an infrastructure failure.
                 print(
                     "DeepSeek harness reached final before a provider error; "
+                    "verifier will score the scientific outcome",
+                    file=sys.stderr,
+                )
+                return 0
+            if _has_accepted_submission(submission_log, start_ts):
+                print(
+                    "Accepted MCP submission was logged before CLI error/exit; "
                     "verifier will score the scientific outcome",
                     file=sys.stderr,
                 )

@@ -174,3 +174,104 @@ def test_runtime_codex_and_pi_agent_end_to_end(tmp_path):
     )
     proc_p_err = subprocess.run(["sh", str(pi_run_sh)], env=env_p, capture_output=True, text=True)
     assert proc_p_err.returncode == 1
+
+
+def test_runtime_budget_epochs_dynamic_cz_routing_and_tight_budget(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+
+    # Stub dumps selected env vars + argv so we can verify exported epochs and prompt routing.
+    script = bin_dir / "dsh"
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        f"open({str(bin_dir / 'dsh.env.json')!r}, 'w').write(json.dumps({{\n"
+        "  'start': os.environ.get('QIQC_START_EPOCH'),\n"
+        "  'deadline': os.environ.get('QIQC_DEADLINE_EPOCH'),\n"
+        "  'sublog': os.environ.get('QIQC_SUBMISSION_LOG'),\n"
+        "  'prompt': sys.argv[-1],\n"
+        "}))\n"
+        "print(json.dumps({'type': 'final', 'text': 'done'}), flush=True)\n"
+    )
+    script.chmod(script.stat().st_mode | stat.S_IXUSR)
+
+    # 1. Generic non-CZ task with 1800s budget -> no cz_agent.py, has qlib.py + tight-budget + concrete milestones
+    env = _base_env(tmp_path, bin_dir)
+    env["QIQC_AGENT_TIMEOUT"] = "1800"
+    pathlib.Path(env["QIQC_TASK_INPUT"]).write_text("Estimate molecular ground state energy.\n")
+    proc = subprocess.run(["sh", str(RUN_SH)], env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    seen = json.loads((bin_dir / "dsh.env.json").read_text())
+    assert float(seen["deadline"]) - float(seen["start"]) == pytest.approx(1800.0, abs=0.05)
+    assert seen["sublog"].endswith("submissions.jsonl")
+    assert "cz_agent.py" not in seen["prompt"]
+    assert "qlib.py" in seen["prompt"]
+    assert "Tight-budget numerical modeling discipline" in seen["prompt"]
+    assert "1080s" in seen["prompt"] and "1260s" in seen["prompt"] and "1440s" in seen["prompt"]
+
+    # 2. CZ task with 3600s budget -> injects cz_agent.py, omits tight-budget block
+    env["QIQC_AGENT_TIMEOUT"] = "3600"
+    pathlib.Path(env["QIQC_TASK_INPUT"]).write_text(
+        "Calibrate the tunable_coupler_cz net-zero flux pulse with a cryoscope.\n"
+    )
+    proc2 = subprocess.run(["sh", str(RUN_SH)], env=env, capture_output=True, text=True)
+    assert proc2.returncode == 0, proc2.stderr
+    seen2 = json.loads((bin_dir / "dsh.env.json").read_text())
+    assert "cz_agent.py" in seen2["prompt"]
+    assert "Tight-budget numerical modeling discipline" not in seen2["prompt"]
+
+
+def test_runtime_pi_reasoning_toggle(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    pi_run_sh = _stage_harness_copy(tmp_path, "pi")
+    _make_stub_cli(
+        bin_dir,
+        "pi",
+        [json.dumps({"type": "agent_settled", "aborted": False, "message": {"stopReason": "stop"}})],
+    )
+    env = _base_env(tmp_path, bin_dir)
+    proc = subprocess.run(["sh", str(pi_run_sh)], env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    cfg_default = json.loads((tmp_path / "state" / "pi-agent" / "models.json").read_text())
+    assert cfg_default["providers"]["qiqc"]["models"][0]["reasoning"] is False
+
+    env["QIQC_PI_REASONING"] = "1"
+    proc2 = subprocess.run(["sh", str(pi_run_sh)], env=env, capture_output=True, text=True)
+    assert proc2.returncode == 0, proc2.stderr
+    cfg_on = json.loads((tmp_path / "state" / "pi-agent" / "models.json").read_text())
+    assert cfg_on["providers"]["qiqc"]["models"][0]["reasoning"] is True
+
+
+def test_runtime_submission_log_guards_trailing_provider_error(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    codex_run_sh = _stage_harness_copy(tmp_path, "codex")
+
+    # Stub logs an accepted MCP submission during the run, then hits a provider turn.failed
+    script = bin_dir / "codex"
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, time\n"
+        "if os.environ.get('WRITE_SUB') == '1':\n"
+        "    with open(os.environ['QIQC_SUBMISSION_LOG'], 'a') as f:\n"
+        "        f.write(json.dumps({'ts': time.time(), 'tool': 'submit_final_answer', 'ok': True}) + '\\n')\n"
+        "print(json.dumps({'type': 'turn.failed', 'message': 'gateway 502'}), flush=True)\n"
+    )
+    script.chmod(script.stat().st_mode | stat.S_IXUSR)
+
+    env = _base_env(tmp_path, bin_dir)
+    # Without submission log entry -> infrastructure failure (exit 1)
+    env["WRITE_SUB"] = "0"
+    stale_log = tmp_path / "state" / "codex" / "submissions.jsonl"
+    stale_log.parent.mkdir(parents=True, exist_ok=True)
+    stale_log.write_text(json.dumps({"ts": 100.0, "tool": "submit_old", "ok": True}) + "\n")
+    proc_fail = subprocess.run(["sh", str(codex_run_sh)], env=env, capture_output=True, text=True)
+    assert proc_fail.returncode == 1
+
+    # With a fresh accepted submission during this run -> exit 0 so verifier scores it
+    env["WRITE_SUB"] = "1"
+    proc_ok = subprocess.run(["sh", str(codex_run_sh)], env=env, capture_output=True, text=True)
+    assert proc_ok.returncode == 0, proc_ok.stderr
+    assert "Accepted MCP submission was logged" in proc_ok.stderr
+

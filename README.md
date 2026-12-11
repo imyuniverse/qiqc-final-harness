@@ -17,10 +17,17 @@ beyond `v1.0.0` contain post-competition bug fixes and local tests. See
 The harness has two layers.
 
 **General layer** — identical for every task. `harness/runtime.py` builds the
-task prompt, launches the native CLI named by `harness.json`, enforces the
-wall-clock budget, and guarantees a valid submission exists before the run
-ends. `harness/qsim.py` gives the agent a small client for the task's MCP
-service (`list`, `call`, `batch`).
+task prompt (dynamically routing the CZ solver only to CZ tasks, injecting live
+`QIQC_START_EPOCH`/`QIQC_DEADLINE_EPOCH` budget clocks and tight-budget
+numerical-modeling milestones, and protecting accepted MCP submissions against
+trailing provider errors), launches the native CLI named by `harness.json`, and
+enforces the wall-clock budget. `harness/qsim.py` gives the agent a small client
+for the task's MCP service (`list`, `schema`, `call`, `run-job`, `batch`, plus
+persistent `QSimClient`, automatic stdout spillover guard, `/qsim_logs` artifact
+resolution, and live stderr budget status). `harness/qlib.py` provides a pure
+`numpy`/`scipy` quantum physics and numerical fitting toolkit (operators, PWC &
+Lindblad propagators, subspace fidelity, 4-projection Ramsey uncertainty,
+separable damped-cosine fitting, bootstrap CIs, and benchmarked parallel map).
 
 **Solver layer** — task-specific physics. Only one task has a dedicated
 solver: `harness/cz_agent.py`, a measured-in-situ chain for the
@@ -38,11 +45,13 @@ answer.
 ```
 adapter/run.sh        entrypoint (executes harness/runtime.py)
 harness.json          runtime selector (deepseek)
-harness/runtime.py    prompt assembly, CLI launch, timeout and submission guards
-harness/qsim.py       MCP client: list / call / batch
+harness/runtime.py    prompt assembly, live budget injection, CLI launch, submission guards
+harness/qsim.py       MCP client: list / schema / call / run-job / batch + QSimClient
+harness/qlib.py       reusable numpy/scipy quantum physics, fitting, and budget primitives
 harness/cz_agent.py   net-zero CZ solver (only task with a dedicated solver)
 harness/terminal.py   terminal-event validation for the native CLI
 harness/PLAYBOOK.md   physics and acceptance checks of the CZ solver
+tests/                local mock and physics verification test suite (pytest)
 artifacts/            the frozen archive that was evaluated (19,831 bytes)
 SUBMISSION.md         checksum and inventory of that archive
 SHA256SUMS.txt        machine-checkable checksums of the archive and tree

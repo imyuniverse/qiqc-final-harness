@@ -212,3 +212,175 @@ def test_qsim_fatal_transport_classifier_handles_mcp_and_httpx_errors():
     assert qsim._is_fatal_transport_error(wrapper)
     eg = ExceptionGroup("subtasks failed", [ValueError("x"), RemoteProtocolError("eof")])
     assert qsim._is_fatal_transport_error(eg)
+
+
+def test_qsim_budget_footer_and_spillover_guard(monkeypatch, tmp_path, capsys):
+    servers = [{"name": "qsim", "transport": "streamable-http", "url": "http://mock/mcp"}]
+    monkeypatch.setenv("QIQC_MCP_SERVERS", json.dumps(servers))
+    monkeypatch.setenv("QIQC_OUT_DIR", str(tmp_path / "spill"))
+    monkeypatch.setenv("QIQC_START_EPOCH", "1000.0")
+    monkeypatch.setenv("QIQC_DEADLINE_EPOCH", "2000.0")
+
+    big_payload = {"data": list(range(200)), "meta": {"tag": "huge"}}
+    _patch_mcp(monkeypatch, lambda n, a: _FakeResult(big_payload))
+
+    rc = asyncio.run(qsim.main(["--max-chars", "200", "call", "heavy_tool", "{}"]))
+    assert rc == 0
+    captured = capsys.readouterr()
+    # stdout remains strict JSON summary; budget footer lives on stderr only
+    assert "[budget]" not in captured.out
+    assert "[budget]" in captured.err
+    summary = json.loads(captured.out)
+    assert summary["truncated"] is True
+    assert summary["bytes"] > 200
+    assert "data" in summary["top_keys"]
+    spilled = pathlib.Path(summary["saved_to"])
+    assert spilled.is_file()
+    assert json.loads(spilled.read_text()) == big_payload
+
+    # format_budget_status phase transitions
+    assert "solve/characterize" in (qsim.format_budget_status(now=1200.0) or "")
+    assert "milestone" in (qsim.format_budget_status(now=1650.0) or "")
+    assert "STOP new long jobs" in (qsim.format_budget_status(now=1850.0) or "")
+    assert "OVER BUDGET" in (qsim.format_budget_status(now=2100.0) or "")
+
+
+def test_qsim_schema_action(monkeypatch, capsys):
+    servers = [{"name": "qsim", "transport": "streamable-http", "url": "http://mock/mcp"}]
+    monkeypatch.setenv("QIQC_MCP_SERVERS", json.dumps(servers))
+    monkeypatch.delenv("QIQC_START_EPOCH", raising=False)
+    monkeypatch.delenv("QIQC_DEADLINE_EPOCH", raising=False)
+
+    rich_tools = {
+        "tools": [
+            {
+                "name": "run_sim",
+                "description": "Execute a quantum circuit simulation.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "shots": {"type": "integer"},
+                        "seed": {"type": "integer"},
+                    },
+                    "required": ["shots"],
+                },
+            },
+            {"name": "submit_answer", "description": "Submit final answer."},
+        ]
+    }
+
+    class _SchemaSession(_FakeSession):
+        async def list_tools(self):
+            return _FakeResult(rich_tools)
+
+    @asynccontextmanager
+    async def fake_client(url: str):
+        yield ("r", "w")
+
+    monkeypatch.setattr(qsim, "_session_factory", lambda: (fake_client, lambda r, w: _SchemaSession(None)))
+
+    rc = asyncio.run(qsim.main(["schema"]))
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "run_sim(shots: integer (req), seed: integer (opt))" in out
+    assert "submit_answer()" in out
+
+    rc_one = asyncio.run(qsim.main(["schema", "run_sim"]))
+    assert rc_one == 0
+    out_one = capsys.readouterr().out
+    assert "run_sim(" in out_one and "submit_answer" not in out_one
+
+    rc_miss = asyncio.run(qsim.main(["schema", "no_such_tool"]))
+    assert rc_miss == 1
+    assert "not found" in capsys.readouterr().err
+
+
+def test_qsim_run_job_artifact_resolution_and_concurrency(monkeypatch, tmp_path, capsys):
+    servers = [{"name": "qsim", "transport": "streamable-http", "url": "http://mock/mcp"}]
+    monkeypatch.setenv("QIQC_MCP_SERVERS", json.dumps(servers))
+    log_dir = tmp_path / "qsim_logs"
+    (log_dir / "jobs").mkdir(parents=True)
+    (log_dir / "jobs" / "j1.json").write_text(json.dumps({"data": {"probs": [0.1, 0.9]}}))
+    monkeypatch.setenv("QIQC_LOG_DIR", str(log_dir))
+
+    poll_counts: dict[str, int] = {}
+
+    def handler(name, args):
+        if name == "start_job":
+            jid = f"job-{args['k']}"
+            return _FakeResult({"content": [{"type": "text", "text": json.dumps({"job_id": jid})}]})
+        if name == "start_fail":
+            return _FakeResult({"content": [{"type": "text", "text": json.dumps({"job_id": "bad-1"})}]})
+        if name == "inline_tool":
+            return _FakeResult({"content": [{"type": "text", "text": json.dumps({"status": "complete", "data": {"v": 42}})}]})
+        if name == "get_job_result":
+            jid = args["job_id"]
+            poll_counts[jid] = poll_counts.get(jid, 0) + 1
+            if jid == "bad-1":
+                return _FakeResult({"content": [{"type": "text", "text": json.dumps({"status": "failed", "error": "boom"})}]})
+            if poll_counts[jid] == 1:
+                return _FakeResult({"content": [{"type": "text", "text": json.dumps({"status": "running"})}]})
+            if jid == "job-1":
+                body = {
+                    "status": "complete",
+                    "data": None,
+                    "metadata": {"result_artifact": {"relative_path": "jobs/j1.json"}},
+                }
+            else:
+                body = {"status": "complete", "data": {"k": int(jid.split("-")[1]) * 10}}
+            return _FakeResult({"content": [{"type": "text", "text": json.dumps(body)}]})
+        raise AssertionError(f"unexpected tool {name}")
+
+    _patch_mcp(monkeypatch, handler)
+
+    # CLI run-job polls through running -> complete and resolves /qsim_logs artifact
+    rc = asyncio.run(qsim.main(["--poll-interval", "0.001", "run-job", "start_job", '{"k": 1}']))
+    assert rc == 0
+    res = json.loads(capsys.readouterr().out)
+    assert res["data"] == {"probs": [0.1, 0.9]}
+    assert res["_resolved_artifact"].endswith("jobs/j1.json")
+
+    # Failed job exits 1 cleanly with JSON error payload
+    rc_fail = asyncio.run(qsim.main(["--poll-interval", "0.001", "run-job", "start_fail", "{}"]))
+    assert rc_fail == 1
+    err_out = json.loads(capsys.readouterr().out)
+    assert "failed" in err_out["error"]
+
+    # Inline complete result needs zero polling
+    rc_inline = asyncio.run(qsim.main(["run-job", "inline_tool", "{}"]))
+    assert rc_inline == 0
+    assert json.loads(capsys.readouterr().out)["data"] == {"v": 42}
+
+    # Persistent QSimClient.run_jobs_concurrent preserves exact order via job_id
+    async def _run_many():
+        async with qsim.QSimClient() as client:
+            steps = [{"tool": "start_job", "arguments": {"k": k}} for k in (2, 3, 4, 5)]
+            return await client.run_jobs_concurrent(steps, max_concurrency=3, poll_interval=0.001)
+
+    many = asyncio.run(_run_many())
+    assert [r["data"]["k"] for r in many] == [20, 30, 40, 50]
+
+
+def test_qsim_submission_log_recording(monkeypatch, tmp_path):
+    servers = [{"name": "qsim", "transport": "streamable-http", "url": "http://mock/mcp"}]
+    sub_log = tmp_path / "submissions.jsonl"
+    monkeypatch.setenv("QIQC_MCP_SERVERS", json.dumps(servers))
+    monkeypatch.setenv("QIQC_SUBMISSION_LOG", str(sub_log))
+
+    def handler(name, args):
+        if name == "submit_bad":
+            return _FakeResult({"isError": True}, is_error=True)
+        return _FakeResult({"ok": True})
+
+    _patch_mcp(monkeypatch, handler)
+
+    assert asyncio.run(qsim.main(["call", "ping", "{}"])) == 0
+    assert asyncio.run(qsim.main(["call", "submit_bad", "{}"])) == 1
+    assert not sub_log.exists()
+
+    assert asyncio.run(qsim.main(["call", "submit_final_answer", "{}"])) == 0
+    lines = [json.loads(line) for line in sub_log.read_text().splitlines()]
+    assert len(lines) == 1
+    assert lines[0]["tool"] == "submit_final_answer"
+    assert lines[0]["ok"] is True
+
