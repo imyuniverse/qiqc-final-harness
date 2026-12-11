@@ -82,6 +82,10 @@ def _is_fatal_transport_error(exc: BaseException, _depth: int = 0) -> bool:
     err_data = getattr(exc, "error", None)
     if getattr(err_data, "code", None) == -32000:
         return True
+    sub_excs = getattr(exc, "exceptions", None)
+    if isinstance(sub_excs, tuple):
+        if any(_is_fatal_transport_error(sub, _depth + 1) for sub in sub_excs):
+            return True
     for linked in (getattr(exc, "__cause__", None), getattr(exc, "__context__", None)):
         if linked is not None and linked is not exc and _is_fatal_transport_error(linked, _depth + 1):
             return True

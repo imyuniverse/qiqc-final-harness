@@ -324,11 +324,18 @@ def test_quadrature_center_and_zero_visibility_cryo_rejected(monkeypatch, tmp_pa
     # Codex Round-2 P2#1 counterexample: flat 0.5 probabilities (zero visibility) must fail stage_cryo
     monkeypatch.setattr(cz_agent, "STATE", tmp_path / "flat_cryo")
     monkeypatch.setattr(cz_agent, "cryo_point", lambda n, amp, axis, cf: 0.5)
-    with pytest.raises(RuntimeError, match="visibility too low"):
+    with pytest.raises(RuntimeError, match="visibility"):
+        cz_agent.stage_cryo(0.2683)
+
+    # Codex Round-3 counterexample: constant (0.8, 0.6) has apparent radius 0.1414 but zero variation
+    monkeypatch.setattr(
+        cz_agent, "cryo_point", lambda n, amp, axis, cf: 0.8 if axis == "y" else 0.6
+    )
+    with pytest.raises(RuntimeError, match="variation"):
         cz_agent.stage_cryo(0.2683)
 
 
-def test_refine_idle_null_rejects_ramsey_wrap_around_and_noisy_multi_crossing():
+def test_refine_idle_null_and_stage_idle_fluke_reranking(monkeypatch, tmp_path):
     null_true = 0.2683
     xs = np.linspace(0.245, 0.290, 7)
     rows_cross = [[float(x), 1800.0 * (x - null_true) + 3000.0 * (x - null_true) ** 2] for x in xs]
@@ -351,6 +358,27 @@ def test_refine_idle_null_rejects_ramsey_wrap_around_and_noisy_multi_crossing():
     est_wrap = cz_agent._refine_idle_null(rows_wrap, idle_ns=2000.0)
     assert est_wrap is not None and abs(est_wrap - 0.250) < 1e-3
 
+    # Codex Round-3 counterexample: [0, 8, 1, 0.2, 2] where first point re-measures 100 kHz -> must pick 0.2 kHz
+    monkeypatch.setattr(cz_agent, "STATE", tmp_path / "idle_fluke")
+    monkeypatch.setattr(cz_agent, "IDLE_STEP", 0.011)
+    first_seen = {"p0": False}
+    grid_vals = [0.0, 8.0, 1.0, 0.2, 2.0]
+    grid_pts = [round(float(x), 4) for x in np.arange(0.245, 0.2905, 0.011)]
+
+    def fake_idle_zz(flux: float, idle_ns: float = 2000.0, shots: int = 8000) -> float:
+        idx = min(range(len(grid_pts)), key=lambda i: abs(grid_pts[i] - flux))
+        if idx == 0 and abs(flux - grid_pts[0]) < 1e-5:
+            if not first_seen["p0"]:
+                first_seen["p0"] = True
+                return 0.0
+            return 100.0
+        return grid_vals[idx]
+
+    monkeypatch.setattr(cz_agent, "idle_zz_khz", fake_idle_zz)
+    out_idle = cz_agent.stage_idle()
+    assert abs(out_idle["idle_zz_khz"]) < 1.0
+    assert abs(out_idle["coupler_idle_flux"] - grid_pts[3]) < 0.005
+
 
 def test_stage_rabi_high_j_nonuniform_and_uniform_counterexamples(monkeypatch, tmp_path):
     monkeypatch.setattr(cz_agent, "STATE", tmp_path / "rabi_state")
@@ -366,18 +394,15 @@ def test_stage_rabi_high_j_nonuniform_and_uniform_counterexamples(monkeypatch, t
             return {"02": p02, "11": 1.0 - p02}
         return fake_pulse
 
-    # Round-1 P1#1: uniform 15 ns step, 29.90 MHz + pi/4, no chevron seed
     monkeypatch.setattr(cz_agent, "pulse", make_pulse_stub(29.90, math.pi / 4.0, 0.0))
     out_hi = cz_agent.stage_rabi(crossing, durations=list(range(0, 105, 15)))
     assert abs(out_hi["f_mhz"] - 29.90) < 0.1
 
-    # Round-1 P1#1: 5 MHz + 0.05 baseline
     monkeypatch.setattr(cz_agent, "pulse", make_pulse_stub(5.0, 0.2, 0.05))
     out_lo = cz_agent.stage_rabi(crossing, durations=list(range(0, 105, 15)))
     assert abs(out_lo["f_mhz"] - 5.0) < 0.1
     assert out_lo["low_identifiability"] is True
 
-    # Round-2 P1#1: J=20 MHz (f=56.5685 MHz) on default short-budget non-uniform schedule (no aliasing!)
     cz_agent.configure_budget(600.0)
     f_j20 = 20.0 * 2.0 * math.sqrt(2.0)
     monkeypatch.setattr(cz_agent, "pulse", make_pulse_stub(f_j20, 0.35, 0.02))
@@ -389,8 +414,8 @@ def test_stage_rabi_high_j_nonuniform_and_uniform_counterexamples(monkeypatch, t
 def test_stage_tune_near_root_midpoint_refinement_and_confirmation_gate(monkeypatch, tmp_path):
     monkeypatch.setattr(cz_agent, "STATE", tmp_path / "tune_state")
     monkeypatch.setattr(cz_agent, "TUNE_GRID", 5)
+    cz_agent.STATE_DATA.clear()
 
-    # Round-2 P1#4 counterexample 1: phi(d) = pi - 0.001 - 5*d (d=0 is within tol, no strict bracket)
     def near_root_at_zero(dh: float, previous: float | None = None):
         true_phi = math.pi - 0.001 - 5.0 * dh
         raw = cz_agent.wrap(true_phi)
@@ -402,20 +427,19 @@ def test_stage_tune_near_root_midpoint_refinement_and_confirmation_gate(monkeypa
     assert abs(out_zero["delta_hold"] - 0.0) < 1e-6
     assert abs(cz_agent.wrap(out_zero["phi_2q_tuned"] - math.pi)) < 0.01
 
-    # Round-2 P1#4 counterexample 2: 5-point grid with 2*pi jump per interval -> midpoint pass catches root!
-    def aliased_2pi_grid(dh: float, previous: float | None = None):
-        # Grid spacing on 5 points over [0, 0.045] is 0.01125; slope 2*pi/0.01125 wraps to 0 on coarse grid!
-        slope = 2.0 * math.pi / 0.01125
-        true_phi = 0.4 + slope * dh
-        raw = cz_agent.wrap(true_phi)
-        unwrapped = raw if previous is None else previous + cz_agent.wrap(raw - previous)
-        return raw, float(unwrapped)
+    # Round-2 & Round-3 counterexamples: 5-point 2*pi step for BOTH +0.25 rad and -1.0 rad initial phases
+    for phi0 in (0.25, -1.0):
+        def aliased_2pi_grid(dh: float, previous: float | None = None, _p0: float = phi0):
+            slope = 2.0 * math.pi / 0.01125
+            true_phi = _p0 + slope * dh
+            raw = cz_agent.wrap(true_phi)
+            unwrapped = raw if previous is None else previous + cz_agent.wrap(raw - previous)
+            return raw, float(unwrapped)
 
-    monkeypatch.setattr(cz_agent, "measure_at", aliased_2pi_grid)
-    out_mid = cz_agent.stage_tune()
-    assert abs(cz_agent.wrap(out_mid["phi_2q_tuned"] - math.pi)) < 0.02
+        monkeypatch.setattr(cz_agent, "measure_at", aliased_2pi_grid)
+        out_mid = cz_agent.stage_tune()
+        assert abs(cz_agent.wrap(out_mid["phi_2q_tuned"] - math.pi)) < 0.02
 
-    # Round-1 P1#4: confirmation shots off by +0.2 rad must fail
     calls = {"count": 0}
     def bad_confirm(dh: float, previous: float | None = None):
         calls["count"] += 1
@@ -432,7 +456,9 @@ def test_stage_tune_near_root_midpoint_refinement_and_confirmation_gate(monkeypa
         cz_agent.stage_tune()
 
 
-def test_verify_and_submit_gates_saturation_bad_phi_gate_flux_and_legacy_rabi(monkeypatch, tmp_path):
+def test_verify_and_submit_gates_saturation_leakage_opposing_phases_gate_flux_and_legacy_rabi(
+    monkeypatch, tmp_path
+):
     # 1) DAC saturation rejected in verify
     monkeypatch.setattr(cz_agent, "STATE", tmp_path / "sat_state")
     cz_agent.STATE_DATA.clear()
@@ -447,29 +473,63 @@ def test_verify_and_submit_gates_saturation_bad_phi_gate_flux_and_legacy_rabi(mo
     with pytest.raises(RuntimeError, match="DAC saturation"):
         cz_agent.stage_verify(0.010)
 
-    # 2) Round-2 P1#5: verify rejecting phi_2Q = 0 rad
+    # 2) Run up through tune on normal device
     device = SyntheticCZDevice(seed=101)
     _bind_device(monkeypatch, tmp_path, device, budget_s=600.0)
     for stage in ("idle", "cryo", "chevron", "rabi", "tune"):
         assert cz_agent.main([stage]) == 0
 
+    # 3) Round-3 P1#2 counterexample: opposing phase errors (pi - 1) and (-pi + 1) whose circular mean is pi!
+    seq = iter([math.pi - 1.0, -math.pi + 1.0])
+    monkeypatch.setattr(cz_agent, "phi2q", lambda prog: next(seq))
+    with pytest.raises(RuntimeError, match="conditional phase out of tolerance"):
+        cz_agent.main(["verify"])
+
+    # 4) Round-2 P1#5: phi_2Q = 0 rejected
     monkeypatch.setattr(cz_agent, "phi2q", lambda prog: 0.0)
     with pytest.raises(RuntimeError, match="conditional phase out of tolerance"):
         cz_agent.main(["verify"])
 
-    # Restore real phi2q and verify cleanly
+    # 5) Round-3 P1#1 counterexample: high |11> leakage (75%) rejected in verify
+    monkeypatch.undo()
+    _bind_device(monkeypatch, tmp_path, device, budget_s=600.0)
+    orig_pulse = cz_agent.pulse
+
+    def high_leak_pulse(coupler_flux, programmed, prep=None, post=None, idle_ns=0.0, shots=4096, measure=(1, 2)):
+        if not post and measure == (1, 2) and prep and len(prep) == 2:
+            return {"02": 0.75, "11": 0.25}
+        return orig_pulse(coupler_flux, programmed, prep, post, idle_ns=idle_ns, shots=shots, measure=measure)
+
+    monkeypatch.setattr(cz_agent, "pulse", high_leak_pulse)
+    with pytest.raises(RuntimeError, match="verification leakage out of tolerance"):
+        cz_agent.main(["verify"])
+
+    # Restore clean pulse and run verify
     monkeypatch.undo()
     _bind_device(monkeypatch, tmp_path, device, budget_s=600.0)
     assert cz_agent.main(["verify"]) == 0
 
-    # 3) Round-2 P1#6: mutating GATE_FLUX after verify must invalidate fingerprint on submit
+    # 6) Tampering verify.json with opposing raw phase samples or high leakage must fail submit
+    v_path = cz_agent.STATE / "verify.json"
+    v_good = json.loads(v_path.read_text())
+    v_bad_phi = dict(v_good, phi_2q_samples=[math.pi - 1.0, -math.pi + 1.0], phi_2q=math.pi)
+    v_path.write_text(json.dumps(v_bad_phi))
+    with pytest.raises(RuntimeError, match="CZ acceptance check"):
+        cz_agent.main(["submit"])
+
+    v_bad_leak = dict(v_good, leakage=0.19, leakage_per_input={"00": 0.0, "01": 0.0, "10": 0.0, "11": 0.76})
+    v_path.write_text(json.dumps(v_bad_leak))
+    with pytest.raises(RuntimeError, match="CZ acceptance check"):
+        cz_agent.main(["submit"])
+    v_path.write_text(json.dumps(v_good))
+
+    # 7) Mutating GATE_FLUX after verify invalidates fingerprint
     monkeypatch.setattr(cz_agent, "GATE_FLUX", 0.37)
     with pytest.raises(RuntimeError, match="re-run verify before submit"):
         cz_agent.main(["submit"])
     monkeypatch.setattr(cz_agent, "GATE_FLUX", 0.36)
 
-    # 4) Round-2 P1#6: legacy 81120ee rabi.json (f_mhz=28.284, j_mhz=20.0, no schema_version)
-    #    must recompute J = f_mhz / (2*sqrt(2)) = 10.0 MHz on submit!
+    # 8) Legacy 81120ee rabi.json recomputed cleanly on submit
     rabi_path = cz_agent.STATE / "rabi.json"
     rabi_path.write_text(json.dumps({"f_mhz": 20.0 * math.sqrt(2.0), "j_mhz": 20.0, "rows": []}))
     assert cz_agent.main(["submit"]) == 0
@@ -480,8 +540,8 @@ def test_verify_and_submit_gates_saturation_bad_phi_gate_flux_and_legacy_rabi(mo
 
 @pytest.mark.parametrize("j_true", [10.5, 20.0])
 def test_short_budget_600s_end_to_end_all_pulses_through_flux_line(monkeypatch, tmp_path, j_true):
-    """Codex Round-2 core regressions: production 600s budget for J=10.5 AND J=20.0 MHz,
-    with ALL characterization and CZ pulses routed through the independent DAC + flux line."""
+    """Codex Round-2 & Round-3 core regressions: production 600s budget for J=10.5 AND J=20.0 MHz,
+    with ALL pulses through independent DAC + flux line, asserting BOTH J accuracy AND low leakage."""
     log_dir = tmp_path / f"qsim_logs_{j_true}"
     monkeypatch.setenv("QIQC_LOG_DIR", str(log_dir))
     device = SyntheticCZDevice(j_mhz=j_true, seed=2026, artifact_dir=log_dir)
@@ -494,6 +554,7 @@ def test_short_budget_600s_end_to_end_all_pulses_through_flux_line(monkeypatch, 
     stage_a = answer["stage_a"]
     stage_b = answer["stage_b"]
     stage_c = answer["stage_c"]
+    verify_saved = json.loads((cz_agent.STATE / "verify.json").read_text())
 
     assert abs(stage_a["coupler_decoupling_flux_raw"] - device.idle_null) < 0.003
     assert abs(stage_a["alpha_2_mhz_raw"] - device.alpha_2_mhz) < 4.0
@@ -507,6 +568,9 @@ def test_short_budget_600s_end_to_end_all_pulses_through_flux_line(monkeypatch, 
     assert abs(sum(stage_b["intended_flux_samples"])) < 1e-10
     assert max(abs(x) for x in stage_b["programmed_dac_samples"]) <= 0.70
     assert stage_b["net_zero_satisfied"] is True
-    assert abs(cz_agent.wrap(stage_c["measured_conditional_phase_rad_raw"] - math.pi)) < 0.10
+    assert abs(cz_agent.wrap(stage_c["measured_conditional_phase_rad_raw"] - math.pi)) < 0.05
+    # Strict low-leakage assertion for BOTH J=10.5 and J=20.0 MHz!
+    assert stage_c["measured_leakage_raw"] < 2e-3
+    assert verify_saved["leakage_per_input"]["11"] < 5e-3
     assert stage_c["predistortion_residual_raw"] < 2e-4
     assert list((log_dir / "jobs").glob("*.json"))

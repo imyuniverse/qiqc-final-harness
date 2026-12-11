@@ -43,6 +43,8 @@ DH_MIN = 0.0
 DH_MAX = 0.045
 TUNE_CONFIRM_TOL = 0.05
 VERIFY_RESIDUAL_MAX = 0.02
+VERIFY_LEAKAGE_MAX = 0.01
+VERIFY_LEAKAGE_11_MAX = 0.03
 SCHEMA_VERSION = 2
 
 CRYO_N: int = 40
@@ -477,15 +479,25 @@ def _refine_idle_null(rows: list[list[float]], idle_ns: float = 2000.0) -> float
 def stage_idle() -> dict:
     grid = [round(float(x), 4) for x in np.arange(0.245, 0.2905, IDLE_STEP)]
     rows = []
+    grid_samples: dict[float, list[float]] = {}
     for flux in grid:
         zz = idle_zz_khz(flux)
         rows.append([flux, zz])
+        grid_samples[flux] = [zz]
         print(f"  idle flux {flux:.4f}  ZZ {zz:+8.2f} kHz", flush=True)
-    best_grid = min(rows, key=lambda r: abs(r[1]))
-    # Re-measure the best grid point independently so a single-shot zero fluke cannot win unconfirmed.
-    zz_re = idle_zz_khz(best_grid[0])
-    rows.append([best_grid[0], zz_re])
-    best = [best_grid[0], 0.5 * (best_grid[1] + zz_re)]
+
+    # Confirm the best grid point; if a re-measure reveals a single-shot fluke,
+    # re-rank across all grid points and confirm the new winner.
+    for _ in range(2):
+        best_flux = min(grid, key=lambda fl: abs(float(np.mean(grid_samples[fl]))))
+        if len(grid_samples[best_flux]) >= 2:
+            break
+        zz_re = idle_zz_khz(best_flux)
+        rows.append([best_flux, zz_re])
+        grid_samples[best_flux].append(zz_re)
+    best_flux = min(grid, key=lambda fl: abs(float(np.mean(grid_samples[fl]))))
+    best = [best_flux, float(np.mean(grid_samples[best_flux]))]
+
     for cand in _idle_crossing_candidates(rows[: len(grid)]):
         if abs(cand - best[0]) > 1e-5:
             zz_cand = idle_zz_khz(cand)
@@ -655,9 +667,11 @@ def stage_cryo(coupler_flux: float) -> dict:
     pc, ps = np.array(p_cos), np.array(p_sin)
     cx, cy = _quadrature_center(pc, ps)
     vis_radius = float(np.mean(np.hypot(pc - cx, ps - cy)))
-    if vis_radius < 0.05:
+    quad_spread = float(min(np.std(pc), np.std(ps)))
+    if vis_radius < 0.05 or quad_spread < 0.03:
         raise RuntimeError(
-            f"cryoscope quadrature visibility too low to identify settling (radius={vis_radius:.4f})"
+            f"cryoscope quadrature visibility/variation too low to identify settling "
+            f"(radius={vis_radius:.4f}, spread={quad_spread:.4f})"
         )
     off = 0.5 * (cx + cy)
     raw_angles = np.arctan2(ps - cy, pc - cx)
@@ -675,6 +689,7 @@ def stage_cryo(coupler_flux: float) -> dict:
         "offset": float(off),
         "center": [cx, cy],
         "visibility_radius": vis_radius,
+        "quadrature_spread": quad_spread,
     }
     save("cryo.json", out)
     print(f"  settling A={np.round(amps,4).tolist()} tau={np.round(taus,3).tolist()}", flush=True)
@@ -917,20 +932,37 @@ def measure_at(dh: float, previous: float | None = None) -> tuple[float, float]:
     return raw, float(unwrapped)
 
 
+def _tune_window() -> tuple[float, float]:
+    """Compute hold-detuning window centered on the adiabatic 1*pi CZ operating point."""
+    j_mhz = STATE_DATA.get("j_mhz", STATE_DATA.get("j_chevron_mhz"))
+    if j_mhz is None:
+        return DH_MIN, DH_MAX
+    j_ghz = float(j_mhz) * 1e-3
+    s = 1.0 / (2.0 * T_HOLD)
+    dh_est = max(0.0, (8.0 * j_ghz * j_ghz - s * s) / (2.0 * s))
+    dh_lo = max(DH_MIN, round(dh_est - 0.025, 4))
+    dh_hi = max(DH_MAX, round(dh_est + 0.035, 4))
+    if dh_lo >= dh_hi - 0.01:
+        dh_lo = DH_MIN
+    return dh_lo, dh_hi
+
+
 def _find_odd_pi_bracket(rows: list[list[float]]) -> tuple[int | None, float]:
-    for i in range(len(rows) - 1):
+    # Prefer highest delta_hold bracket (most adiabatic / lowest leakage branch).
+    for i in range(len(rows) - 2, -1, -1):
         u0, u1 = rows[i][2], rows[i + 1][2]
         lo, hi = min(u0, u1), max(u0, u1)
         k_lo = math.ceil((lo / math.pi - 1.0) / 2.0)
         k_hi = math.floor((hi / math.pi - 1.0) / 2.0)
         if k_lo <= k_hi:
-            k_best = min(range(k_lo, k_hi + 1), key=lambda k: abs((2 * k + 1) * math.pi - u0))
+            k_best = min(range(k_lo, k_hi + 1), key=lambda k: abs((2 * k + 1) * math.pi - u1))
             return i, (2 * k_best + 1) * math.pi
     return None, math.pi
 
 
 def stage_tune() -> dict:
-    grid = [round(float(x), 5) for x in np.linspace(DH_MIN, DH_MAX, TUNE_GRID)]
+    dh_lo, dh_hi = _tune_window()
+    grid = [round(float(x), 5) for x in np.linspace(dh_lo, dh_hi, TUNE_GRID)]
     rows = []
     previous = None
     for dh in grid:
@@ -942,9 +974,16 @@ def stage_tune() -> dict:
     bracket, target = _find_odd_pi_bracket(rows)
     best_coarse = min(rows, key=lambda r: abs(wrap(r[1] - math.pi)))
 
-    # If coarse scan missed both a bracket and a near-root point (e.g. 2*pi aliasing),
-    # interleave midpoints once and re-unwrap across the denser sorted grid.
-    if bracket is None and abs(wrap(best_coarse[1] - math.pi)) > TUNE_CONFIRM_TOL:
+    # If coarse scan missed a bracket/near-root OR adjacent wrapped steps sit near the
+    # +-pi branch cut (> 2.5 rad), interleave midpoints (up to twice) and re-unwrap.
+    for _ in range(2):
+        max_jump = max(
+            (abs(wrap(rows[i + 1][1] - rows[i][1])) for i in range(len(rows) - 1)),
+            default=0.0,
+        )
+        need_bracket = bracket is None and abs(wrap(best_coarse[1] - math.pi)) > TUNE_CONFIRM_TOL
+        if not need_bracket and max_jump <= 2.5:
+            break
         mid_pts = [
             round(0.5 * (rows[i][0] + rows[i + 1][0]), 5) for i in range(len(rows) - 1)
         ]
@@ -963,7 +1002,7 @@ def stage_tune() -> dict:
     if bracket is not None:
         a, ua = rows[bracket][0], rows[bracket][2]
         b, ub = rows[bracket + 1][0], rows[bracket + 1][2]
-        # Guarded secant/bisection strictly inside the bracket [a, b] within [DH_MIN, DH_MAX].
+        # Guarded secant/bisection strictly inside the bracket [a, b] within [dh_lo, dh_hi].
         if min(abs(wrap(ua - target)), abs(wrap(ub - target))) >= 0.006:
             for _ in range(6):
                 lo_x, hi_x = min(a, b), max(a, b)
@@ -976,7 +1015,7 @@ def stage_tune() -> dict:
                     m = a + (b - a) * (target - ua) / (ub - ua)
                     if not (lo_x + 0.05 * span <= m <= hi_x - 0.05 * span):
                         m = 0.5 * (a + b)
-                m = float(min(max(m, DH_MIN), DH_MAX))
+                m = float(min(max(m, dh_lo), dh_hi))
                 raw, um = measure_at(m, ua)
                 print(f"  secant delta_hold {m:.5f}  phi_2Q {raw:+.4f}  (err {wrap(raw - target):+.4f})",
                       flush=True)
@@ -995,7 +1034,7 @@ def stage_tune() -> dict:
     else:
         raise RuntimeError(
             f"no hold detuning brackets phi_2Q = pi (mod 2pi) in "
-            f"[{DH_MIN:.4f}, {DH_MAX:.4f}]; closest {best_coarse[2]:.3f}"
+            f"[{dh_lo:.4f}, {dh_hi:.4f}]; closest {best_coarse[2]:.3f}"
         )
 
     checked = []
@@ -1018,6 +1057,7 @@ def stage_tune() -> dict:
         "verify": checked,
         "phi_2q_tuned": float(mean_phi),
         "confirm_mean_err_rad": float(mean_err),
+        "window": [dh_lo, dh_hi],
         "scan": rows,
     }
     save("tune.json", out)
@@ -1061,23 +1101,39 @@ def stage_verify(delta_hold: float) -> dict:
             leak_total += value
     out["leakage"] = leak_total / 4.0
     out["leakage_per_input"] = per
-    phi_meas = phi2q(programmed)
-    phi_err = abs(wrap(phi_meas - math.pi))
-    if phi_err > 2.0 * TUNE_CONFIRM_TOL:
-        phi_retry = phi2q(programmed)
-        phi_meas = math.atan2(
-            math.sin(phi_meas) + math.sin(phi_retry),
-            math.cos(phi_meas) + math.cos(phi_retry),
+    if out["leakage"] > VERIFY_LEAKAGE_MAX or per["11"] > VERIFY_LEAKAGE_11_MAX:
+        raise RuntimeError(
+            f"verification leakage out of tolerance: "
+            f"avg={out['leakage']:.4e} (max {VERIFY_LEAKAGE_MAX:.2e}), "
+            f"|11>={per['11']:.4e} (max {VERIFY_LEAKAGE_11_MAX:.2e})"
         )
-        phi_err = abs(wrap(phi_meas - math.pi))
-        if phi_err > 2.0 * TUNE_CONFIRM_TOL:
-            raise RuntimeError(
-                f"verification conditional phase out of tolerance: "
-                f"phi_2q={phi_meas:+.4f} (err {phi_err:.4f} rad)"
-            )
-    out["phi_2q"] = float(phi_meas)
-    out["phi_2q_err_rad"] = float(phi_err)
-    out["cz_verified"] = bool(diag["net_zero_satisfied"] and phi_err <= 2.0 * TUNE_CONFIRM_TOL)
+
+    phi_samples = [float(phi2q(programmed))]
+    if abs(wrap(phi_samples[0] - math.pi)) > TUNE_CONFIRM_TOL:
+        phi_samples.append(float(phi2q(programmed)))
+    phi_mean = math.atan2(
+        sum(math.sin(p) for p in phi_samples),
+        sum(math.cos(p) for p in phi_samples),
+    )
+    mean_err = abs(wrap(phi_mean - math.pi))
+    max_err = max(abs(wrap(p - math.pi)) for p in phi_samples)
+    if mean_err > TUNE_CONFIRM_TOL or max_err > 2.0 * TUNE_CONFIRM_TOL:
+        raise RuntimeError(
+            f"verification conditional phase out of tolerance: "
+            f"samples={[round(p, 4) for p in phi_samples]}, "
+            f"mean_err={mean_err:.4f} rad, max_err={max_err:.4f} rad"
+        )
+    out["phi_2q"] = float(phi_mean)
+    out["phi_2q_samples"] = phi_samples
+    out["phi_2q_err_rad"] = float(mean_err)
+    out["phi_2q_max_err_rad"] = float(max_err)
+    out["cz_verified"] = bool(
+        diag["net_zero_satisfied"]
+        and out["leakage"] <= VERIFY_LEAKAGE_MAX
+        and per["11"] <= VERIFY_LEAKAGE_11_MAX
+        and mean_err <= TUNE_CONFIRM_TOL
+        and max_err <= 2.0 * TUNE_CONFIRM_TOL
+    )
     out["phi_10"] = four_projection(programmed, False)
     out["phi_01"] = four_projection(programmed, False, probe="q2")
     out["idle_zz_khz"] = idle_zz_khz(STATE_DATA["coupler_idle_flux"], idle_ns=4000.0)
@@ -1105,10 +1161,29 @@ def stage_submit() -> dict:
             "verify.json does not match current calibration/tune waveform; "
             "re-run verify before submit"
         )
-    phi_err = abs(wrap(float(verify.get("phi_2q", 0.0)) - math.pi))
-    if not verify.get("cz_verified") or phi_err > 2.0 * TUNE_CONFIRM_TOL:
+    phi_samples = verify.get("phi_2q_samples")
+    if not isinstance(phi_samples, list) or not phi_samples:
+        raise RuntimeError("verify.json missing raw phi_2q_samples; re-run verify before submit")
+    phi_mean = math.atan2(
+        sum(math.sin(float(p)) for p in phi_samples),
+        sum(math.cos(float(p)) for p in phi_samples),
+    )
+    mean_err = abs(wrap(phi_mean - math.pi))
+    max_err = max(abs(wrap(float(p) - math.pi)) for p in phi_samples)
+    leak_avg = float(verify.get("leakage", 1.0))
+    leak_11 = float((verify.get("leakage_per_input") or {}).get("11", 1.0))
+    if (
+        not verify.get("cz_verified")
+        or not verify.get("net_zero_satisfied")
+        or mean_err > TUNE_CONFIRM_TOL
+        or max_err > 2.0 * TUNE_CONFIRM_TOL
+        or leak_avg > VERIFY_LEAKAGE_MAX
+        or leak_11 > VERIFY_LEAKAGE_11_MAX
+    ):
         raise RuntimeError(
-            f"verify.json did not pass CZ acceptance check (phi_2q err {phi_err:.4f} rad); "
+            f"verify.json did not pass CZ acceptance check "
+            f"(mean_err={mean_err:.4f}, max_err={max_err:.4f}, "
+            f"leakage={leak_avg:.4e}, leak_11={leak_11:.4e}); "
             "re-tune and re-verify before submit"
         )
     gate_t = len(intended) * DT
@@ -1256,6 +1331,7 @@ def main(argv: list[str] | None = None) -> int:
     if stage == "tune":
         _populate_cryo(load("cryo.json"))
         _populate_chevron(load("chevron.json"))
+        STATE_DATA["j_mhz"] = _load_rabi_j()
         print("[5/6] conditional-phase loop: hold detuning", flush=True)
         STATE_DATA["delta_hold"] = stage_tune()["delta_hold"]
         return 0

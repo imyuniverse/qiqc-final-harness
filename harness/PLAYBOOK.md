@@ -70,12 +70,14 @@ checked for ±0.70 Φ₀ DAC saturation, realized waveform residual, and net-zer
 `φ₂Q` is measured, not predicted: q1 in `|+>`, q2 in `|0>` or `|1>`, four
 projections per branch, and `φ₂Q = φ(q2=1) - φ(q2=0)`. The four-projection
 estimator `atan2(B-D, C-A)` cancels the readout offset and visibility exactly,
-so no separate readout calibration is needed. A coarse scan over `δ_hold ∈ [0, 0.045]`
-(with automatic midpoint refinement if no bracket or near-root is found) unwraps
-the phase, brackets any odd multiple `(2k + 1)π` (`φ₂Q ≡ π mod 2π`), and runs
-guarded secant/bisection inside the bracket; two independent confirmation
-measurements must satisfy circular-mean error `≤ 0.05 rad` and max single-shot
-error `≤ 0.10 rad` before saving `tune.json`.
+so no separate readout calibration is needed. The coarse scan centers its
+`δ_hold` window on the adiabatic `1π` CZ estimate from measured `J` (at least
+`[0, 0.045] GHz`, shifting upward for high `J` so the low-leakage adiabatic
+branch is selected), with up to two automatic midpoint-refinement passes if no
+bracket or near-root is found. Preferring the highest-`δ_hold` odd-`π` bracket
+(`φ₂Q ≡ π mod 2π`), guarded secant/bisection lands on it; two independent
+confirmation measurements must satisfy circular-mean error `≤ 0.05 rad` and max
+single-shot error `≤ 0.10 rad` before saving `tune.json`.
 
 Because the hold frequency is measured through a fitted crossing, the phase is
 *not* assumed to be a linear function of `δ_hold` — the loop closes on the shot
@@ -84,12 +86,14 @@ data itself, which is what makes it robust to a ±10 MHz error in `α₂`.
 ## Stage 6 — verification and submission (`verify`, `submit`)
 
 Checks DAC saturation, predistortion residual, net-zero realized area, leakage
-from the four computational inputs (`q2 -> 2` channel), `φ₂Q` (enforcing
-`|wrap(φ₂Q - π)| ≤ 0.10 rad`), the two single-qubit phases (`φ₀₁`, `φ₁₀`) that
-become the virtual-Z corrections, and the static ZZ at the idle bias, recording
-a SHA-256 fingerprint of the device, gate bias, calibration, and waveform in
-`verify.json`. `submit` verifies schema version, fingerprint, and CZ acceptance
-before assembling `stage_a` / `stage_b` / `stage_c` and calling `submit_final_answer`.
+from the four computational inputs (`q2 -> 2` channel, enforcing avg `≤ 1%` and
+`|11> ≤ 3%`), `φ₂Q` (recording raw sample(s) and enforcing circular-mean error
+`≤ 0.05 rad` and max single-sample error `≤ 0.10 rad`), the two single-qubit
+phases (`φ₀₁`, `φ₁₀`) that become the virtual-Z corrections, and the static ZZ
+at the idle bias, recording a SHA-256 fingerprint of the device, gate bias,
+calibration, and waveform in `verify.json`. `submit` re-verifies schema version,
+fingerprint, raw phase samples, leakage thresholds, and `cz_verified` before
+assembling `stage_a` / `stage_b` / `stage_c` and calling `submit_final_answer`.
 
 ## Changing the runtime
 

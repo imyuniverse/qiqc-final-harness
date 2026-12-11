@@ -206,7 +206,9 @@ def test_qsim_fatal_transport_classifier_handles_mcp_and_httpx_errors():
     assert qsim._is_fatal_transport_error(McpError())
     assert qsim._is_fatal_transport_error(RemoteProtocolError("server disconnected"))
     assert not qsim._is_fatal_transport_error(RuntimeError("tool logic error"))
-    # Wrapped transport cause should also be recognized
+    # Wrapped transport cause and ExceptionGroup should also be recognized
     wrapper = RuntimeError("call failed")
     wrapper.__cause__ = RemoteProtocolError("stream reset")
     assert qsim._is_fatal_transport_error(wrapper)
+    eg = ExceptionGroup("subtasks failed", [ValueError("x"), RemoteProtocolError("eof")])
+    assert qsim._is_fatal_transport_error(eg)
