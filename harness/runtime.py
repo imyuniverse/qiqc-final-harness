@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """QIQC real CLI adapter. Execute only inside the isolated agent sandbox."""
 
-import json, os, pathlib, subprocess, sys
+import json, math, os, pathlib, subprocess, sys
 
 
 def main():
@@ -26,10 +26,10 @@ def main():
             raise SystemExit(name + " is required")
     try:
         timeout_s = float(os.environ["QIQC_AGENT_TIMEOUT"])
-        if timeout_s <= 0:
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError
     except ValueError:
-        raise SystemExit("QIQC_AGENT_TIMEOUT must be a positive number")
+        raise SystemExit("QIQC_AGENT_TIMEOUT must be a finite positive number")
     prompt = pathlib.Path(os.environ["QIQC_TASK_INPUT"]).read_text()
     url = os.environ["QIQC_MODEL_URL"].rstrip("/")
     for suffix in ("/responses", "/chat/completions"):
@@ -280,8 +280,16 @@ def main():
             # error is different: it is an infrastructure failure and must
             # not be converted into reward 0 merely because the wrapper
             # process itself exited zero.
-            if kind == "deepseek-harness" and any(
-                row.get("type") == "final" and row.get("text") for row in rows
+            first_final = next(
+                (i for i, row in enumerate(rows) if row.get("type") == "final" and row.get("text")),
+                None,
+            )
+            first_error = next(
+                (i for i, row in enumerate(rows) if row.get("type") == "error"),
+                None,
+            )
+            if kind == "deepseek-harness" and first_final is not None and (
+                first_error is None or first_final < first_error
             ):
                 # The run already reached its terminal event, so the answer is
                 # on the MCP side; a provider error printed afterwards must not

@@ -11,24 +11,32 @@ import pathlib
 def _session_factory():
     from mcp import ClientSession
 
-    try:  # mcp 2.x
+    try:  # newer mcp 1.x / 2.x export streamable_http_client (returns 2- or 3-tuple)
         from mcp.client.streamable_http import streamable_http_client as client
-    except ImportError:  # mcp 1.x
+    except ImportError:  # older mcp 1.x
         from mcp.client.streamable_http import streamablehttp_client as client
 
     return client, ClientSession
 
 
 def _select_server(servers: list[dict], name: str | None, parser: argparse.ArgumentParser) -> dict:
+    if not isinstance(servers, list):
+        parser.error("QIQC_MCP_SERVERS must be a JSON array")
     if name:
-        matches = [s for s in servers if s.get("name") == name]
+        matches = [s for s in servers if isinstance(s, dict) and s.get("name") == name]
         if len(matches) != 1:
-            available = ", ".join(str(s.get("name", "<unnamed>")) for s in servers) or "(none)"
+            available = ", ".join(
+                str(s.get("name", "<unnamed>")) if isinstance(s, dict) else "<invalid>"
+                for s in servers
+            ) or "(none)"
             parser.error(f"MCP server {name!r} not found (available: {available})")
         server = matches[0]
     else:
-        if len(servers) != 1:
-            available = ", ".join(str(s.get("name", "<unnamed>")) for s in servers) or "(none)"
+        if len(servers) != 1 or not isinstance(servers[0], dict):
+            available = ", ".join(
+                str(s.get("name", "<unnamed>")) if isinstance(s, dict) else "<invalid>"
+                for s in servers
+            ) or "(none)"
             parser.error(
                 f"Expected one task MCP service from the runner (found {len(servers)}: {available}); "
                 "pass --server NAME to select one"
@@ -37,6 +45,29 @@ def _select_server(servers: list[dict], name: str | None, parser: argparse.Argum
     if server.get("transport") != "streamable-http" or not server.get("url"):
         parser.error("Selected MCP service must use streamable-http transport with a url")
     return server
+
+
+def _validate_plan(plan: object, parser: argparse.ArgumentParser) -> list[dict]:
+    if not isinstance(plan, list):
+        parser.error("batch plan must be a JSON array")
+    for idx, step in enumerate(plan):
+        if not isinstance(step, dict):
+            parser.error(f"batch step {idx} must be a JSON object")
+        tool_name = step.get("tool")
+        if not isinstance(tool_name, str) or not tool_name:
+            parser.error(f"batch step {idx} must include a non-empty string 'tool'")
+        step_args = step.get("arguments")
+        if step_args is not None and not isinstance(step_args, dict):
+            parser.error(f"batch step {idx} 'arguments' must be a JSON object")
+    return plan
+
+
+def _is_fatal_transport_error(exc: Exception) -> bool:
+    return isinstance(exc, (ConnectionError, EOFError, BrokenPipeError)) or type(exc).__name__ in (
+        "ClosedResourceError",
+        "BrokenResourceError",
+        "EndOfStream",
+    )
 
 
 def _error_preview(payload: dict, limit: int = 120) -> str:
@@ -64,6 +95,9 @@ async def main(argv: list[str] | None = None):
     parameters = json.loads(args.arguments)
     if not isinstance(parameters, dict):
         parser.error("tool arguments must be a JSON object")
+    plan = None
+    if args.action == "batch":
+        plan = _validate_plan(json.loads(pathlib.Path(args.tool).read_text()), parser)
 
     client, ClientSession = _session_factory()
     async with client(server["url"]) as streams:
@@ -73,16 +107,13 @@ async def main(argv: list[str] | None = None):
             if args.action == "batch":
                 # One connection for a whole plan; payloads go to a file so the
                 # transcript keeps only short summaries.
-                plan = json.loads(pathlib.Path(args.tool).read_text())
-                if not isinstance(plan, list):
-                    parser.error("batch plan must be a JSON array")
                 out_path = pathlib.Path(
                     args.out or os.environ.get("QIQC_BATCH_OUT", "/tmp/qsim-batch.jsonl")
                 )
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 failures = 0
                 with out_path.open("w") as sink:
-                    for step in plan:
+                    for idx, step in enumerate(plan):
                         tool_name = step["tool"]
                         try:
                             result = await session.call_tool(
@@ -97,6 +128,27 @@ async def main(argv: list[str] | None = None):
                             )
                             sink.flush()
                             print(f"{tool_name}: error ({err_text} -> {out_path})", flush=True)
+                            if _is_fatal_transport_error(exc):
+                                for rem in plan[idx + 1 :]:
+                                    failures += 1
+                                    rem_tool = rem["tool"]
+                                    sink.write(
+                                        json.dumps(
+                                            {
+                                                "tool": rem_tool,
+                                                "call": rem,
+                                                "skipped": True,
+                                                "error": "skipped after transport disconnect",
+                                            }
+                                        )
+                                        + "\n"
+                                    )
+                                    sink.flush()
+                                    print(
+                                        f"{rem_tool}: skipped (transport disconnected -> {out_path})",
+                                        flush=True,
+                                    )
+                                break
                             continue
                         payload = result.model_dump(mode="json")
                         payload_json = json.dumps(payload)

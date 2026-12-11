@@ -1,4 +1,4 @@
-"""Unit tests for harness/qsim.py covering MCP 1.x/2.x streams, multi-server, and batch mode."""
+"""Unit tests for harness/qsim.py covering MCP streams, multi-server, plan validation, and batch resilience."""
 
 import asyncio
 from contextlib import asynccontextmanager
@@ -100,25 +100,39 @@ def test_qsim_multi_server_selection(monkeypatch, capsys):
     monkeypatch.setenv("QIQC_MCP_SERVERS", json.dumps(servers))
     seen_urls = _patch_mcp(monkeypatch, lambda n, a: _FakeResult({"tool": n}))
 
-    # Without --server, multiple servers must produce a clear CLI error.
     with pytest.raises(SystemExit) as exc:
         asyncio.run(qsim.main(["list"]))
     assert exc.value.code != 0
     assert "--server" in capsys.readouterr().err
 
-    # With --server beta, the matching endpoint is selected.
     rc = asyncio.run(qsim.main(["--server", "beta", "list"]))
     assert rc == 0
     assert seen_urls == ["http://beta/mcp"]
 
 
-def test_qsim_batch_resilience_and_out_flag(monkeypatch, tmp_path, capsys):
+def test_qsim_batch_validates_plan_before_connecting(monkeypatch, tmp_path, capsys):
+    """Codex P2#3 counterexample: malformed step must fail upfront without connecting."""
+    servers = [{"name": "qsim", "transport": "streamable-http", "url": "http://mock/mcp"}]
+    monkeypatch.setenv("QIQC_MCP_SERVERS", json.dumps(servers))
+    seen_urls = _patch_mcp(monkeypatch, lambda n, a: _FakeResult({"tool": n}))
+
+    plan_path = tmp_path / "bad_plan.json"
+    plan_path.write_text(json.dumps([{"tool": "ping"}, {}, {"tool": "ping"}]))
+
+    with pytest.raises(SystemExit) as exc:
+        asyncio.run(qsim.main(["batch", str(plan_path)]))
+    assert exc.value.code != 0
+    assert "batch step 1" in capsys.readouterr().err
+    assert seen_urls == []  # never opened MCP connection
+
+
+def test_qsim_batch_resilience_and_disconnect_handling(monkeypatch, tmp_path, capsys):
     servers = [{"name": "qsim", "transport": "streamable-http", "url": "http://mock/mcp"}]
     monkeypatch.setenv("QIQC_MCP_SERVERS", json.dumps(servers))
 
     def handler(name, args):
-        if name == "boom":
-            raise RuntimeError("transient disconnect")
+        if name == "recoverable_err":
+            raise RuntimeError("transient tool error")
         if name == "soft_err":
             return _FakeResult(
                 {"isError": True, "content": [{"type": "text", "text": "invalid flux"}]},
@@ -134,7 +148,7 @@ def test_qsim_batch_resilience_and_out_flag(monkeypatch, tmp_path, capsys):
         json.dumps(
             [
                 {"tool": "ok_one", "arguments": {"i": 1}},
-                {"tool": "boom", "arguments": {"i": 2}},
+                {"tool": "recoverable_err", "arguments": {"i": 2}},
                 {"tool": "soft_err", "arguments": {"i": 3}},
                 {"tool": "ok_two", "arguments": {"i": 4}},
             ]
@@ -142,16 +156,37 @@ def test_qsim_batch_resilience_and_out_flag(monkeypatch, tmp_path, capsys):
     )
 
     rc = asyncio.run(qsim.main(["--out", str(out_path), "batch", str(plan_path)]))
-    assert rc == 1  # two steps failed, yet all 4 steps ran and were logged
+    assert rc == 1
 
     stdout_lines = capsys.readouterr().out.strip().splitlines()
     assert len(stdout_lines) == 4
     assert "ok_one: ok" in stdout_lines[0]
-    assert "boom: error (RuntimeError: transient disconnect" in stdout_lines[1]
+    assert "recoverable_err: error (RuntimeError: transient tool error" in stdout_lines[1]
     assert "soft_err: error" in stdout_lines[2] and "invalid flux" in stdout_lines[2]
     assert "ok_two: ok" in stdout_lines[3]
 
     rows = [json.loads(line) for line in out_path.read_text().splitlines()]
-    assert [r["tool"] for r in rows] == ["ok_one", "boom", "soft_err", "ok_two"]
-    assert rows[1]["error"] == "RuntimeError: transient disconnect"
+    assert [r["tool"] for r in rows] == ["ok_one", "recoverable_err", "soft_err", "ok_two"]
     assert rows[3]["result"] == {"echo": {"i": 4}}
+
+    # Fatal transport disconnect must mark remaining steps skipped without calling them.
+    called_after_drop: list[str] = []
+
+    def drop_handler(name, args):
+        called_after_drop.append(name)
+        if name == "drop_here":
+            raise ConnectionResetError("peer reset")
+        return _FakeResult({"ok": True})
+
+    _patch_mcp(monkeypatch, drop_handler)
+    drop_plan = tmp_path / "drop_plan.json"
+    drop_out = tmp_path / "drop_out.jsonl"
+    drop_plan.write_text(
+        json.dumps([{"tool": "first"}, {"tool": "drop_here"}, {"tool": "must_not_run"}])
+    )
+    rc2 = asyncio.run(qsim.main(["--out", str(drop_out), "batch", str(drop_plan)]))
+    assert rc2 == 1
+    assert called_after_drop == ["first", "drop_here"]
+    drop_rows = [json.loads(line) for line in drop_out.read_text().splitlines()]
+    assert len(drop_rows) == 3
+    assert drop_rows[2]["skipped"] is True

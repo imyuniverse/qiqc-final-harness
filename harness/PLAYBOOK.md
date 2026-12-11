@@ -18,10 +18,11 @@ so a later stage reuses earlier measurements instead of re-spending shots.
 ## Stage 1 — coupler decoupling null (`idle`)
 
 Static-ZZ Ramsey: q1 in `|+>`, q2 in `|0>` or `|1>`, a 2 µs idle, four projections
-per branch. Scan the coupler flux over [0.245, 0.290], refine the zero crossing on
-the signed ZZ curve (with a signed quadratic fallback if ZZ does not change sign),
-and confirm the refined bias with a measurement. This is the bias where `J_eff`
-and `zeta` both vanish, i.e. the idle parking spot.
+per branch. Scan the coupler flux over [0.245, 0.290], refine the highest-SNR
+zero crossing(s) on the signed ZZ curve (with a signed quadratic fallback if ZZ
+does not change sign), and confirm the refined bias with a measurement. This
+directly constrains the bias where static ZZ (`zeta`) vanishes (the idle parking
+spot; `J_eff = 0` is implied by the coupler model rather than measured separately).
 
 ## Stage 2 — flux-line settling (`cryo`)
 
@@ -30,23 +31,27 @@ Square-step cryoscope on the quadratic sweet-spot arc: q1 in `|+>`, N samples of
 (up to `N = 1…64` at 4096 shots per quadrature for budgets ≥ 3000 s),
 with the coupler parked at the decoupling null so the drive is single-qubit.
 A least-squares circle fit on the two quadratures fixes the readout center
-(immune to non-integer oscillation periods), `atan2` gives θ(N), and a
-separable non-linear least squares fits two discrete first-order poles
+(immune to non-integer oscillation periods, falling back to the mean on degenerate
+arcs), `atan2` gives θ(N), and a separable non-linear least squares fits two
+discrete first-order poles
 
     s[n] = 1 - Σ_k A_k (1 - α_k)^n ,  α_k = Δt / (τ_k + Δt),  Δt = 0.4 ns
 
 with the model weight pinned to one (the transient is linear in `A_k`, so a free
-weight is degenerate with a common amplitude scale). The fit also rejects
-pole banks whose inverse is not minimum-phase.
+weight is degenerate with a common amplitude scale). The fit enforces a stable
+minimum-phase inverse (nonzero leading tap `b[0]` and all numerator roots strictly
+inside the unit circle).
 
 ## Stage 3 — `|11>-|02>` crossing (`chevron`) and the gap (`rabi`)
 
 A 2-D chevron: prepare `|11>`, hold a square flux pulse for 10…120 ns, read the
-`q2 -> 2` population, over 5–9 fluxes (budget-scaled) spanning [0.264, 0.274]. Fitting
-`P(t) = ½ - ½cos(2πΩt)` with `Ω(Φ) = sqrt((ω₁(Φ) - ω₂ - α₂)² + 2J²)` returns the
-crossing (hence `α₂`, `Φ_cross`) and a cross-check on `J`. A smooth-ramp Rabi at
-the crossing then measures the `|11>-|02>` rate directly, `J = f/√2`, at the
-declared gate bias.
+`q2 -> 2` population, over 5–9 fluxes (budget-scaled) spanning [0.264, 0.274]. Under
+the two-level coupling Hamiltonian `H/h = [[δ, √2 J], [√2 J, 0]]`, fitting
+`P(t) = V · (8J²/Ω²) · (½ - ½cos(2πΩt))` with `Ω(Φ) = sqrt((ω₁(Φ) - ω₂ - α₂)² + 8J²)`
+returns the crossing (hence `α₂`, `Φ_cross`) and a cross-check on `J`. A
+smooth-ramp Rabi at the crossing then initializes baseline/amplitude/phase via a
+separable linear frequency scan and measures the resonant `|11>-|02>` rate directly,
+`J = f / (2√2)`, at the declared gate bias (matching the avoided-crossing gap `2√2 J`).
 
 ## Stage 4 — pulse design
 
@@ -55,16 +60,18 @@ ramp to a hold at `ω_cross + δ_hold`, then the same half with the flux sign
 flipped, 2 ns ramp / 22 ns hold per half, 52 ns total. The programmed DAC array
 is the exact rational inverse of the recovered settling (same recursion with
 numerator and denominator swapped), quantised on the 16-bit / 0.4 ns AWG and
-kept inside its ±0.70 Φ₀ range.
+checked for ±0.70 Φ₀ DAC saturation and realized waveform residual.
 
 ## Stage 5 — conditional-phase loop (`tune`)
 
 `φ₂Q` is measured, not predicted: q1 in `|+>`, q2 in `|0>` or `|1>`, four
 projections per branch, and `φ₂Q = φ(q2=1) - φ(q2=0)`. The four-projection
 estimator `atan2(B-D, C-A)` cancels the readout offset and visibility exactly,
-so no separate readout calibration is needed. A coarse scan over `δ_hold`
-unwraps the phase across the whole physical window, brackets `π`, and a secant
-iteration lands on it; two further measurements confirm the operating point.
+so no separate readout calibration is needed. A coarse scan over `δ_hold ∈ [0, 0.045]`
+unwraps the phase across the whole physical window, brackets any odd multiple
+`(2k + 1)π` (`φ₂Q ≡ π mod 2π`), and a guarded secant/bisection iteration lands on
+it; two independent confirmation measurements must pass the phase tolerance before
+saving `tune.json`.
 
 Because the hold frequency is measured through a fitted crossing, the phase is
 *not* assumed to be a linear function of `δ_hold` — the loop closes on the shot
@@ -72,10 +79,13 @@ data itself, which is what makes it robust to a ±10 MHz error in `α₂`.
 
 ## Stage 6 — verification and submission (`verify`, `submit`)
 
-Leakage from the four computational inputs (`q2 -> 2` channel), `φ₂Q`,
-the two single-qubit phases (`φ₀₁`, `φ₁₀`) that become the virtual-Z corrections,
-and the static ZZ at the idle bias. Then `stage_a` / `stage_b` / `stage_c` are
-assembled and pushed through the task's own `submit_final_answer`.
+Checks DAC saturation, predistortion residual, net-zero realized area, leakage
+from the four computational inputs (`q2 -> 2` channel), `φ₂Q`, the two
+single-qubit phases (`φ₀₁`, `φ₁₀`) that become the virtual-Z corrections, and the
+static ZZ at the idle bias, recording a SHA-256 fingerprint of the calibration and
+waveform in `verify.json`. `submit` verifies the fingerprint matches the current
+calibration and `tune.json` before assembling `stage_a` / `stage_b` / `stage_c`
+and calling `submit_final_answer`.
 
 ## Changing the runtime
 

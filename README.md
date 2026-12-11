@@ -9,7 +9,7 @@ Public tasks: 3 / 5 (logical CNOT decoder, Hamiltonian learning, net-zero CZ).
 The evaluated archive is frozen in `artifacts/` and tagged at `v1.0.0` (every
 runtime file in `v1.0.0` is byte-identical to the archive; check it via
 `git checkout v1.0.0 && shasum -a 256 -c SHA256SUMS.txt`). Subsequent commits
-on `main` contain post-competition bug fixes and local tests. See
+beyond `v1.0.0` contain post-competition bug fixes and local tests. See
 [SUBMISSION.md](SUBMISSION.md) for the archive SHA-256 and inventory.
 
 ## Design

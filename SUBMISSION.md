@@ -11,10 +11,10 @@ Challenge 2026 expert final.
 | Runtime | `deepseek` |
 | Newest member | `harness.json`, 2026-11-10 01:29 |
 
-## Byte identity
+## Byte identity (tag `v1.0.0`)
 
-Every runtime file inside the archive is byte-identical to the copy at the
-repository root. Verified with `shasum -a 256` on both sides:
+At tag `v1.0.0`, every runtime file inside the archive is byte-identical to the
+copy at the repository root. Verified with `shasum -a 256` on both sides:
 
 ```
 SAME  harness.json
@@ -28,16 +28,19 @@ SAME  harness/PLAYBOOK.md
 ```
 
 The archive therefore contains 8 files in 2 directories. Nothing was edited,
-reformatted, or re-licensed between evaluation and publication.
+reformatted, or re-licensed between evaluation and publication at `v1.0.0`.
+Post-competition bug fixes and tests live in commits after `v1.0.0`; the
+archived bundle in `artifacts/` remains untouched.
 
 ## Verify it yourself
 
 ```sh
+git checkout v1.0.0
 shasum -a 256 -c SHA256SUMS.txt
 ```
 
-All nine lines must report `OK`. The first line checks the archived bundle,
-the remaining eight check the working tree against it.
+All nine lines must report `OK` at `v1.0.0`. The first line checks the archived
+bundle, the remaining eight check the working tree against it.
 
 ## What this repository adds
 
