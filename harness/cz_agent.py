@@ -43,23 +43,59 @@ DH_MIN = 0.0
 DH_MAX = 0.045
 TUNE_CONFIRM_TOL = 0.05
 VERIFY_RESIDUAL_MAX = 0.02
+SCHEMA_VERSION = 2
+
+CRYO_N: int = 40
+CRYO_TAIL: tuple[int, ...] = ()
+CRYO_SHOTS: int = 4096
+GATE_SHOTS: int = 24000
+IDLE_STEP: float = 0.005
+CHEVRON_FLUXES: int = 9
+CHEVRON_STEP: int = 10
+CHEVRON_DURATIONS: tuple[int, ...] = ()
+RABI_STEP: int = 5
+RABI_DURATIONS: tuple[int, ...] = ()
+TUNE_STEP: float = 0.004
+TUNE_GRID: int = 9
+
+
+def configure_budget(budget_s: float) -> None:
+    """Scale campaign resolution to the wall-clock budget while preserving identifiability."""
+    global CRYO_N, CRYO_TAIL, CRYO_SHOTS, GATE_SHOTS
+    global IDLE_STEP, CHEVRON_FLUXES, CHEVRON_STEP, CHEVRON_DURATIONS
+    global RABI_STEP, RABI_DURATIONS, TUNE_STEP, TUNE_GRID
+
+    if budget_s >= 3000:
+        CRYO_N, CRYO_SHOTS, GATE_SHOTS = 40, 4096, 24000
+        CRYO_TAIL = (44, 50, 58, 68, 80, 96, 116, 138, 164)
+        IDLE_STEP, CHEVRON_FLUXES, CHEVRON_STEP = 0.005, 9, 10
+        CHEVRON_DURATIONS = (6, 10, 14, 18, 24, 32, 44, 60, 80, 104)
+        RABI_STEP = 5
+        RABI_DURATIONS = (0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 22, 28, 36, 48, 64, 82, 100)
+        TUNE_STEP, TUNE_GRID = 0.004, 9
+    elif budget_s >= 1200:
+        CRYO_N, CRYO_SHOTS, GATE_SHOTS = 30, 3072, 16000
+        CRYO_TAIL = (33, 37, 42, 48, 56, 66, 78, 94, 114, 136, 160)
+        IDLE_STEP, CHEVRON_FLUXES, CHEVRON_STEP = 0.007, 7, 15
+        CHEVRON_DURATIONS = (6, 10, 14, 20, 28, 40, 56, 76, 100)
+        RABI_STEP = 10
+        RABI_DURATIONS = (0, 2, 4, 6, 8, 10, 12, 16, 20, 28, 40, 56, 76, 96)
+        TUNE_STEP, TUNE_GRID = 0.006, 7
+    else:
+        CRYO_N, CRYO_SHOTS, GATE_SHOTS = 20, 2048, 8000
+        CRYO_TAIL = (22, 25, 29, 34, 40, 48, 58, 70, 85, 105, 130, 160)
+        IDLE_STEP, CHEVRON_FLUXES, CHEVRON_STEP = 0.011, 5, 20
+        CHEVRON_DURATIONS = (6, 10, 14, 20, 30, 44, 64, 92)
+        RABI_STEP = 15
+        RABI_DURATIONS = (0, 2, 4, 6, 8, 10, 12, 16, 22, 32, 48, 70, 96)
+        TUNE_STEP, TUNE_GRID = 0.008, 5
+
 
 # The runner hands us the wall-clock budget for this run. The validation pass
 # gets a short one, so the campaign is scaled to still reach submit_final_answer
 # inside it; long task budgets keep the full-resolution scans.
 _BUDGET_S = float(os.environ.get("QIQC_AGENT_TIMEOUT", "9000"))
-if _BUDGET_S >= 3000:
-    CRYO_N, CRYO_SHOTS, GATE_SHOTS = 64, 4096, 24000
-    IDLE_STEP, CHEVRON_FLUXES, CHEVRON_STEP = 0.005, 9, 10
-    RABI_STEP, TUNE_STEP, TUNE_GRID = 5, 0.004, 9
-elif _BUDGET_S >= 1200:
-    CRYO_N, CRYO_SHOTS, GATE_SHOTS = 40, 3072, 16000
-    IDLE_STEP, CHEVRON_FLUXES, CHEVRON_STEP = 0.007, 7, 15
-    RABI_STEP, TUNE_STEP, TUNE_GRID = 10, 0.006, 7
-else:
-    CRYO_N, CRYO_SHOTS, GATE_SHOTS = 20, 2048, 8000
-    IDLE_STEP, CHEVRON_FLUXES, CHEVRON_STEP = 0.011, 5, 20
-    RABI_STEP, TUNE_STEP, TUNE_GRID = 15, 0.008, 5
+configure_budget(_BUDGET_S)
 DEVICE = "tunable_coupler_cz_v0"
 TASK_ID = os.environ.get("QIQC_TASK_ID", "tunable_coupler_cz_netzero")
 STATE = pathlib.Path(os.environ.get("QIQC_CZ_STATE", "/tmp/qiqc-cz"))
@@ -338,8 +374,14 @@ def waveform_diagnostics(
 def _waveform_fingerprint(
     delta_hold: float, intended: np.ndarray, programmed: np.ndarray
 ) -> str:
-    """Digest binding verification metrics to the exact calibration and DAC waveform."""
+    """Digest binding verification metrics to device/bias/calibration/DAC configuration."""
     payload = {
+        "schema_version": SCHEMA_VERSION,
+        "device": DEVICE,
+        "dt": round(float(DT), 10),
+        "gate_flux": round(float(GATE_FLUX), 10),
+        "dac_bits": int(DAC_BITS),
+        "dac_full_scale": round(float(DAC_FULL_SCALE), 10),
         "coupler_idle_flux": round(float(STATE_DATA["coupler_idle_flux"]), 10),
         "amplitudes": [round(float(x), 10) for x in STATE_DATA["amplitudes"]],
         "taus_ns": [round(float(x), 10) for x in STATE_DATA["taus_ns"]],
@@ -373,14 +415,23 @@ def idle_zz_khz(coupler_flux: float, idle_ns: float = 2000.0, shots: int = 8000)
     return float(wrap(f1 - f0) / (2 * math.pi * idle_ns) * 1e6)
 
 
-def _idle_crossing_candidates(rows: list[list[float]]) -> list[float]:
-    """Return decoupling-null candidates ranked by crossing SNR (descending |y1 - y0|)."""
+def _idle_crossing_candidates(
+    rows: list[list[float]], idle_ns: float = 2000.0
+) -> list[float]:
+    """Return decoupling-null candidates ranked by genuine crossing SNR, ignoring wrap jumps."""
+    f_wrap = 1e6 / (2.0 * idle_ns)  # 250 kHz at 2000 ns
     crossings = []
     for k in range(len(rows) - 1):
         y0, y1 = rows[k][1], rows[k + 1][1]
         if y0 == 0.0:
-            crossings.append((abs(y1), k, float(rows[k][0])))
+            if abs(y1) < 0.75 * f_wrap:
+                crossings.append((abs(y1), k, float(rows[k][0])))
         elif y0 * y1 < 0.0:
+            # Reject Ramsey phase wrap-around jumps (+f_wrap <-> -f_wrap).
+            if abs(y1 - y0) > 1.25 * f_wrap or (
+                abs(y0) > 0.75 * f_wrap and abs(y1) > 0.75 * f_wrap
+            ):
+                continue
             x0, x1 = rows[k][0], rows[k + 1][0]
             cand = x0 - y0 * (x1 - x0) / (y1 - y0)
             if len(rows) >= 3:
@@ -388,13 +439,14 @@ def _idle_crossing_candidates(rows: list[list[float]]) -> list[float]:
                 idx = max(0, min(idx, len(rows) - 3))
                 xs = np.array([rows[idx][0], rows[idx + 1][0], rows[idx + 2][0]])
                 ys = np.array([rows[idx][1], rows[idx + 1][1], rows[idx + 2][1]])
-                roots = np.roots(np.polyfit(xs, ys, 2))
-                real_in_bracket = [
-                    float(r.real) for r in roots
-                    if abs(r.imag) < 1e-9 and min(x0, x1) <= float(r.real) <= max(x0, x1)
-                ]
-                if len(real_in_bracket) == 1:
-                    cand = real_in_bracket[0]
+                if np.max(np.abs(ys)) < 0.75 * f_wrap:
+                    roots = np.roots(np.polyfit(xs, ys, 2))
+                    real_in_bracket = [
+                        float(r.real) for r in roots
+                        if abs(r.imag) < 1e-9 and min(x0, x1) <= float(r.real) <= max(x0, x1)
+                    ]
+                    if len(real_in_bracket) == 1:
+                        cand = real_in_bracket[0]
             crossings.append((abs(y1 - y0), k, float(cand)))
     if crossings:
         crossings.sort(key=lambda item: item[0], reverse=True)
@@ -416,29 +468,34 @@ def _idle_crossing_candidates(rows: list[list[float]]) -> list[float]:
     return []
 
 
-def _refine_idle_null(rows: list[list[float]]) -> float | None:
+def _refine_idle_null(rows: list[list[float]], idle_ns: float = 2000.0) -> float | None:
     """Estimate top decoupling-null candidate from signed ZZ(flux) scan."""
-    cands = _idle_crossing_candidates(rows)
+    cands = _idle_crossing_candidates(rows, idle_ns=idle_ns)
     return cands[0] if cands else None
 
 
 def stage_idle() -> dict:
-    grid = [round(x, 4) for x in np.arange(0.245, 0.2905, IDLE_STEP)]
+    grid = [round(float(x), 4) for x in np.arange(0.245, 0.2905, IDLE_STEP)]
     rows = []
     for flux in grid:
         zz = idle_zz_khz(flux)
-        rows.append([float(flux), zz])
+        rows.append([flux, zz])
         print(f"  idle flux {flux:.4f}  ZZ {zz:+8.2f} kHz", flush=True)
-    best = min(rows, key=lambda r: abs(r[1]))
-    for cand in _idle_crossing_candidates(rows):
+    best_grid = min(rows, key=lambda r: abs(r[1]))
+    # Re-measure the best grid point independently so a single-shot zero fluke cannot win unconfirmed.
+    zz_re = idle_zz_khz(best_grid[0])
+    rows.append([best_grid[0], zz_re])
+    best = [best_grid[0], 0.5 * (best_grid[1] + zz_re)]
+    for cand in _idle_crossing_candidates(rows[: len(grid)]):
         if abs(cand - best[0]) > 1e-5:
             zz_cand = idle_zz_khz(cand)
             rows.append([float(cand), zz_cand])
             print(f"  idle refine {cand:.5f}  ZZ {zz_cand:+8.2f} kHz", flush=True)
             if abs(zz_cand) < abs(best[1]):
                 best = [float(cand), zz_cand]
-    boundary = bool(abs(best[0] - float(grid[0])) < 1e-6 or abs(best[0] - float(grid[-1])) < 1e-6)
+    boundary = bool(abs(best[0] - grid[0]) < 1e-6 or abs(best[0] - grid[-1]) < 1e-6)
     out = {
+        "schema_version": SCHEMA_VERSION,
         "coupler_idle_flux": float(best[0]),
         "idle_zz_khz": float(best[1]),
         "boundary_solution": boundary,
@@ -461,25 +518,58 @@ def cryo_point(n: int, amp: float, axis: str, coupler_flux: float) -> float:
     return pop(stats, "1")
 
 
-def _cryo_model(amps, taus, amp, n_max):
-    n = np.arange(1, n_max + 1, dtype=float)
-    settled = np.ones(n_max)
+def _cryo_model(amps, taus, amp, ns_or_nmax):
+    if isinstance(ns_or_nmax, (int, np.integer)):
+        ns = np.arange(1, int(ns_or_nmax) + 1, dtype=int)
+    else:
+        ns = np.asarray(ns_or_nmax, dtype=int)
+    n_top = int(np.max(ns))
+    n_all = np.arange(1, n_top + 1, dtype=float)
+    settled = np.ones(n_top)
     for a_k, t_k in zip(amps, taus):
-        settled = settled - a_k * (1.0 - DT / (t_k + DT)) ** n
+        settled = settled - a_k * (1.0 - DT / (t_k + DT)) ** n_all
     omega = OMEGA_MAX * np.sqrt(np.abs(np.cos(np.pi * amp * settled)))
-    return 2 * math.pi * np.cumsum(omega) * DT
+    cum = 2 * math.pi * np.cumsum(omega) * DT
+    return cum[ns - 1]
 
 
-def fit_poles(theta, amp, n_max, max_pole_radius: float = 0.99, min_b0: float = 1e-6):
+def _unwrap_cryo_phase(ns: np.ndarray, raw_angles: np.ndarray) -> np.ndarray:
+    """Unwrap cryoscope Ramsey phase across dense + sparse tail samples via slope extrapolation."""
+    ns = np.asarray(ns, dtype=float)
+    raw = np.asarray(raw_angles, dtype=float)
+    if len(ns) <= 2:
+        return np.unwrap(raw)
+    theta = np.empty_like(raw)
+    theta[0] = raw[0]
+    theta[1] = theta[0] + wrap(raw[1] - theta[0])
+    dtheta_inf = 2.0 * math.pi * (omega1(CRYO_AMP) - OMEGA_MAX) * DT
+    for i in range(2, len(ns)):
+        dn_prev = ns[i - 1] - ns[i - 2]
+        dn_curr = ns[i] - ns[i - 1]
+        if dn_curr <= 1.0:
+            theta[i] = theta[i - 1] + wrap(raw[i] - theta[i - 1])
+        else:
+            slope = (theta[i - 1] - theta[i - 2]) / dn_prev
+            # Physical settled slope lies between 0 and dtheta_inf (with small shot-noise margin).
+            slope = min(max(slope, 1.15 * dtheta_inf), 0.15)
+            pred = theta[i - 1] + slope * dn_curr
+            theta[i] = pred + wrap(raw[i] - pred)
+    return theta
+
+
+def fit_poles(theta, amp, ns_or_nmax, max_pole_radius: float = 0.99, min_b0: float = 1e-6):
     from scipy.optimize import least_squares
 
-    k = np.arange(n_max, dtype=float)
-    tail = np.column_stack([k, np.ones(n_max)])
+    if isinstance(ns_or_nmax, (int, np.integer)):
+        ns = np.arange(1, int(ns_or_nmax) + 1, dtype=int)
+    else:
+        ns = np.asarray(ns_or_nmax, dtype=int)
+    tail = np.column_stack([ns.astype(float), np.ones(len(ns))])
 
     def resid(x):
         # model weight pinned to 1: the transient is linear in A_k, so a free
         # weight is degenerate with a common amplitude scale.
-        target = theta - _cryo_model(x[:2], x[2:], amp, n_max)
+        target = theta - _cryo_model(x[:2], x[2:], amp, ns)
         coef, *_ = np.linalg.lstsq(tail, target, rcond=None)
         return target - tail @ coef
 
@@ -553,21 +643,39 @@ def _quadrature_center(pc: np.ndarray, ps: np.ndarray) -> tuple[float, float]:
 
 
 def stage_cryo(coupler_flux: float) -> dict:
-    print(f"  cryoscope at coupler {coupler_flux:.4f}, amp {CRYO_AMP}, N=1..{CRYO_N}", flush=True)
+    ns = list(range(1, CRYO_N + 1)) + [int(n) for n in CRYO_TAIL if int(n) > CRYO_N]
+    print(f"  cryoscope at coupler {coupler_flux:.4f}, amp {CRYO_AMP}, "
+          f"{len(ns)} pts (N=1..{ns[-1]})", flush=True)
     p_cos, p_sin = [], []
-    for n in range(1, CRYO_N + 1):
+    for idx, n in enumerate(ns, start=1):
         p_cos.append(cryo_point(n, CRYO_AMP, "y", coupler_flux))
         p_sin.append(cryo_point(n, CRYO_AMP, "x", coupler_flux))
-        if n % 25 == 0:
-            print(f"    n={n}", flush=True)
+        if idx % 20 == 0:
+            print(f"    pt {idx}/{len(ns)} (n={n})", flush=True)
     pc, ps = np.array(p_cos), np.array(p_sin)
     cx, cy = _quadrature_center(pc, ps)
+    vis_radius = float(np.mean(np.hypot(pc - cx, ps - cy)))
+    if vis_radius < 0.05:
+        raise RuntimeError(
+            f"cryoscope quadrature visibility too low to identify settling (radius={vis_radius:.4f})"
+        )
     off = 0.5 * (cx + cy)
-    theta = np.unwrap(np.arctan2(ps - cy, pc - cx))
-    amps, taus, cost = fit_poles(theta, CRYO_AMP, CRYO_N)
-    out = {"coupler_flux": coupler_flux, "amp": CRYO_AMP, "n_max": CRYO_N,
-           "amplitudes": [float(a) for a in amps], "taus_ns": [float(t) for t in taus],
-           "cost": cost, "offset": float(off), "center": [cx, cy]}
+    raw_angles = np.arctan2(ps - cy, pc - cx)
+    theta = _unwrap_cryo_phase(np.array(ns), raw_angles)
+    amps, taus, cost = fit_poles(theta, CRYO_AMP, ns)
+    out = {
+        "schema_version": SCHEMA_VERSION,
+        "coupler_flux": coupler_flux,
+        "amp": CRYO_AMP,
+        "n_max": int(ns[-1]),
+        "sample_counts": ns,
+        "amplitudes": [float(a) for a in amps],
+        "taus_ns": [float(t) for t in taus],
+        "cost": cost,
+        "offset": float(off),
+        "center": [cx, cy],
+        "visibility_radius": vis_radius,
+    }
     save("cryo.json", out)
     print(f"  settling A={np.round(amps,4).tolist()} tau={np.round(taus,3).tolist()}", flush=True)
     return out
@@ -576,64 +684,103 @@ def stage_cryo(coupler_flux: float) -> dict:
 # --------------------------------------------------------------- stage: chevron
 
 
+def _prepare_probe_pulse(intended: list[float] | np.ndarray) -> np.ndarray:
+    """Predistort a characterization pulse if cryoscope settling is known and within DAC range."""
+    arr = np.asarray(intended, dtype=float)
+    if "amplitudes" in STATE_DATA and "taus_ns" in STATE_DATA:
+        line = (STATE_DATA["amplitudes"], STATE_DATA["taus_ns"])
+        raw = predistort(arr, line)
+        if len(raw) == 0 or float(np.max(np.abs(raw))) <= DAC_FULL_SCALE:
+            return quantize_dac(raw)
+    return quantize_dac(arr)
+
+
 def _transfer_curve(flux: float, durations, shots: int = 8000):
     prep = [{"qubit": 1, "axis": "x", "angle_rad": math.pi},
             {"qubit": 2, "axis": "x", "angle_rad": math.pi}]
     pts = []
     for t_ns in durations:
         n_samples = int(round(t_ns / DT))
-        programmed = [flux] * n_samples
+        programmed = _prepare_probe_pulse([flux] * n_samples)
         stats = pulse(GATE_FLUX, programmed, prep, [], shots=shots, measure=(1, 2))
         pts.append([round(n_samples * DT, 6), pop(stats, "*2")])
     return pts
 
 
-def stage_chevron() -> dict:
+def stage_chevron(durations=None) -> dict:
     from scipy.optimize import least_squares
 
-    fluxes = [round(x, 4) for x in np.linspace(0.264, 0.274, CHEVRON_FLUXES)]
-    durations = list(range(10, 121, CHEVRON_STEP))
+    fluxes = [round(float(x), 4) for x in np.linspace(0.264, 0.274, CHEVRON_FLUXES)]
+    dur_list = list(CHEVRON_DURATIONS if durations is None else durations)
     data = {}
     for flux in fluxes:
-        data[str(flux)] = _transfer_curve(flux, durations)
+        data[str(flux)] = _transfer_curve(flux, dur_list)
         print(f"  chevron {flux:.4f} " + " ".join(f"{p:.2f}" for _, p in data[str(flux)]), flush=True)
 
     # Consistent 2-level |11>-|02> Hamiltonian: H/h = [[delta, sqrt(2)*J], [sqrt(2)*J, 0]]
     # => gap = 2*sqrt(2)*J, Omega(delta) = sqrt(delta^2 + 8*J^2), contrast = 8*J^2 / Omega^2.
-    def model_point(flux, t_ns, alpha2_mhz, j_mhz, vis):
-        delta = (omega1(flux) - OMEGA_2) * 1e3 - alpha2_mhz
-        gap_sq = 8.0 * j_mhz * j_mhz
+    w1_arr = np.array([(omega1(fl) - OMEGA_2) * 1e3 for fl in fluxes for _ in data[str(fl)]])
+    t_arr = np.array([t for fl in fluxes for t, _ in data[str(fl)]])
+    p_arr = np.array([p for fl in fluxes for _, p in data[str(fl)]])
+
+    def model_vec(a2: float, j: float, vis: float) -> np.ndarray:
+        delta = w1_arr - a2
+        gap_sq = 8.0 * j * j
         omega_sq = delta * delta + gap_sq
-        omega = math.sqrt(omega_sq)
+        omega = np.sqrt(omega_sq)
         contrast = gap_sq / omega_sq
-        return vis * contrast * (0.5 - 0.5 * math.cos(2 * math.pi * omega * 1e-3 * t_ns))
+        return vis * contrast * (0.5 - 0.5 * np.cos(2.0 * math.pi * omega * 1e-3 * t_arr))
+
+    # Global 2-D coarse grid scan over (alpha_2, J) with closed-form optimal visibility.
+    grid_scores = []
+    for a2_0 in np.linspace(-380.0, -260.0, 49):
+        for j_0 in np.linspace(2.0, 24.0, 45):
+            base = model_vec(float(a2_0), float(j_0), 1.0)
+            denom = float(np.dot(base, base))
+            vis_0 = float(np.clip(np.dot(base, p_arr) / denom, 0.3, 1.2)) if denom > 1e-12 else 0.95
+            r = p_arr - vis_0 * base
+            grid_scores.append((float(np.dot(r, r)), float(a2_0), float(j_0), vis_0))
+    grid_scores.sort(key=lambda item: item[0])
+
+    seeds: list[tuple[float, float, float]] = []
+    for _, a2_0, j_0, vis_0 in grid_scores:
+        if all(abs(a2_0 - s[0]) > 6.0 or abs(j_0 - s[1]) > 2.0 for s in seeds):
+            seeds.append((a2_0, j_0, vis_0))
+        if len(seeds) >= 5:
+            break
 
     def resid(x):
-        a2, j, vis = x
-        out = []
-        for flux in fluxes:
-            for t, p in data[str(flux)]:
-                out.append(p - model_point(flux, t, a2, j, vis))
-        return np.array(out)
+        return p_arr - model_vec(float(x[0]), float(x[1]), float(x[2]))
 
     best = None
-    for a2_0 in (-340.0, -315.0, -290.0):
-        for j_0 in (6.0, 10.0, 15.0):
-            fit = least_squares(
-                resid,
-                np.array([a2_0, j_0, 0.95]),
-                method="trf",
-                bounds=((-400.0, 1.0, 0.3), (-250.0, 25.0, 1.2)),
-            )
-            if best is None or fit.cost < best.cost:
-                best = fit
+    for a2_0, j_0, vis_0 in seeds:
+        fit = least_squares(
+            resid,
+            np.array([a2_0, j_0, vis_0]),
+            method="trf",
+            bounds=((-400.0, 1.0, 0.3), (-250.0, 28.0, 1.2)),
+        )
+        if best is None or fit.cost < best.cost:
+            best = fit
     alpha2, j, vis = float(best.x[0]), float(best.x[1]), float(best.x[2])
+    rms = float(np.sqrt(np.mean(best.fun ** 2)))
+    if rms > 0.15:
+        raise RuntimeError(
+            f"chevron fit residual too large (rms={rms:.3f} > 0.15; "
+            f"alpha_2={alpha2:.1f} MHz, J={j:.2f} MHz)"
+        )
     crossing = freq_to_flux(OMEGA_2 + alpha2 * 1e-3)
-    print(f"  alpha_2 {alpha2:.1f} MHz  (J_chevron {j:.2f} MHz, vis {vis:.2f})  crossing {crossing:.5f}",
-          flush=True)
-    out = {"alpha_2_mhz": alpha2, "j_chevron_mhz": j, "visibility": vis,
-           "crossing_flux": crossing, "data": data,
-           "rms": float(np.sqrt(np.mean(best.fun ** 2)))}
+    print(f"  alpha_2 {alpha2:.1f} MHz  (J_chevron {j:.2f} MHz, vis {vis:.2f}, rms {rms:.3f})  "
+          f"crossing {crossing:.5f}", flush=True)
+    out = {
+        "schema_version": SCHEMA_VERSION,
+        "alpha_2_mhz": alpha2,
+        "j_chevron_mhz": j,
+        "visibility": vis,
+        "crossing_flux": crossing,
+        "data": data,
+        "rms": rms,
+    }
     save("chevron.json", out)
     return out
 
@@ -652,7 +799,7 @@ def _rabi_linear_init(ts: np.ndarray, ps: np.ndarray, f_mhz: float) -> tuple[flo
     return sse, off, amp, phase
 
 
-def stage_rabi(crossing: float) -> dict:
+def stage_rabi(crossing: float, durations=None) -> dict:
     """Smooth-ramp Rabi at the crossing -> |11>-|02> rate -> J at the gate bias."""
     from scipy.optimize import least_squares
 
@@ -661,10 +808,12 @@ def stage_rabi(crossing: float) -> dict:
     n_ramp = int(round(T_RAMP / DT))
     ramp = [crossing * 0.5 * (1 - math.cos(math.pi * (i + 0.5) * DT / T_RAMP))
             for i in range(n_ramp)]
+    dur_list = list(RABI_DURATIONS if durations is None else durations)
     rows = []
-    for t_ns in range(0, 105, RABI_STEP):
+    for t_ns in dur_list:
         n_hold = int(round(t_ns / DT))
-        programmed = ramp + [crossing] * n_hold + ramp[::-1]
+        intended = ramp + [crossing] * n_hold + ramp[::-1]
+        programmed = _prepare_probe_pulse(intended)
         stats = pulse(GATE_FLUX, programmed, prep, [], shots=8000, measure=(1, 2))
         rows.append([round(n_hold * DT, 6), pop(stats, "*2")])
     ts = np.array([r[0] for r in rows])
@@ -673,12 +822,19 @@ def stage_rabi(crossing: float) -> dict:
 
     f_min = 2.0
     dts = np.diff(ts)
-    median_dt = float(np.median(dts)) if len(dts) else float(RABI_STEP)
-    f_nyquist = 1e3 / (2.0 * max(median_dt, DT))
-    f_max = min(60.0, 0.98 * f_nyquist)
+    if len(dts) == 0:
+        f_max = 80.0
+    elif float(np.std(dts)) < 0.5:
+        # Uniform sampling: enforce true Nyquist bound to prevent aliasing.
+        f_nyquist = 1e3 / (2.0 * max(float(np.median(dts)), DT))
+        f_max = min(80.0, 0.98 * f_nyquist)
+    else:
+        # Non-uniform multi-rate sampling: fine early spacing resolves up to 80 MHz (J <= 28 MHz).
+        f_nyquist = 1e3 / (2.0 * max(float(np.min(dts)), DT))
+        f_max = min(80.0, 0.98 * f_nyquist)
 
     # Global separable frequency scan to initialize baseline, amplitude, and phase.
-    grid = np.linspace(f_min, f_max, 501)
+    grid = np.linspace(f_min, f_max, 801)
     grid_scores = []
     for f0 in grid:
         sse, off0, amp0, ph0 = _rabi_linear_init(ts, ps, float(f0))
@@ -722,6 +878,7 @@ def stage_rabi(crossing: float) -> dict:
     low_cycles = bool((f_mhz * 1e-3 * float(ts[-1] - ts[0])) < 0.75) if len(ts) >= 2 else True
     print(f"  |11>-|02> rate {f_mhz:.2f} MHz -> J {j:.2f} MHz", flush=True)
     out = {
+        "schema_version": SCHEMA_VERSION,
         "f_mhz": f_mhz,
         "j_mhz": j,
         "offset": float(best.x[0]),
@@ -760,6 +917,18 @@ def measure_at(dh: float, previous: float | None = None) -> tuple[float, float]:
     return raw, float(unwrapped)
 
 
+def _find_odd_pi_bracket(rows: list[list[float]]) -> tuple[int | None, float]:
+    for i in range(len(rows) - 1):
+        u0, u1 = rows[i][2], rows[i + 1][2]
+        lo, hi = min(u0, u1), max(u0, u1)
+        k_lo = math.ceil((lo / math.pi - 1.0) / 2.0)
+        k_hi = math.floor((hi / math.pi - 1.0) / 2.0)
+        if k_lo <= k_hi:
+            k_best = min(range(k_lo, k_hi + 1), key=lambda k: abs((2 * k + 1) * math.pi - u0))
+            return i, (2 * k_best + 1) * math.pi
+    return None, math.pi
+
+
 def stage_tune() -> dict:
     grid = [round(float(x), 5) for x in np.linspace(DH_MIN, DH_MAX, TUNE_GRID)]
     rows = []
@@ -770,53 +939,64 @@ def stage_tune() -> dict:
         rows.append([dh, raw, unwrapped])
         print(f"  delta_hold {dh:.5f}  phi_2Q {raw:+.4f}  (unwrapped {unwrapped:+.4f})", flush=True)
 
-    bracket = None
-    target = math.pi
-    for i in range(len(rows) - 1):
-        u0, u1 = rows[i][2], rows[i + 1][2]
-        lo, hi = min(u0, u1), max(u0, u1)
-        # Any odd multiple (2k + 1)*pi is equivalent to pi (mod 2*pi) for a CZ gate.
-        k_lo = math.ceil((lo / math.pi - 1.0) / 2.0)
-        k_hi = math.floor((hi / math.pi - 1.0) / 2.0)
-        if k_lo <= k_hi:
-            k_best = min(range(k_lo, k_hi + 1), key=lambda k: abs((2 * k + 1) * math.pi - u0))
-            target = (2 * k_best + 1) * math.pi
-            bracket = i
-            break
-    if bracket is None:
-        best = min(rows, key=lambda r: abs(wrap(r[1] - math.pi)))
+    bracket, target = _find_odd_pi_bracket(rows)
+    best_coarse = min(rows, key=lambda r: abs(wrap(r[1] - math.pi)))
+
+    # If coarse scan missed both a bracket and a near-root point (e.g. 2*pi aliasing),
+    # interleave midpoints once and re-unwrap across the denser sorted grid.
+    if bracket is None and abs(wrap(best_coarse[1] - math.pi)) > TUNE_CONFIRM_TOL:
+        mid_pts = [
+            round(0.5 * (rows[i][0] + rows[i + 1][0]), 5) for i in range(len(rows) - 1)
+        ]
+        for dh in mid_pts:
+            raw, _ = measure_at(dh)
+            rows.append([dh, raw, raw])
+            print(f"  midpoint delta_hold {dh:.5f}  phi_2Q {raw:+.4f}", flush=True)
+        rows.sort(key=lambda r: r[0])
+        prev = None
+        for r in rows:
+            r[2] = float(r[1] if prev is None else prev + wrap(r[1] - prev))
+            prev = r[2]
+        bracket, target = _find_odd_pi_bracket(rows)
+        best_coarse = min(rows, key=lambda r: abs(wrap(r[1] - math.pi)))
+
+    if bracket is not None:
+        a, ua = rows[bracket][0], rows[bracket][2]
+        b, ub = rows[bracket + 1][0], rows[bracket + 1][2]
+        # Guarded secant/bisection strictly inside the bracket [a, b] within [DH_MIN, DH_MAX].
+        if min(abs(wrap(ua - target)), abs(wrap(ub - target))) >= 0.006:
+            for _ in range(6):
+                lo_x, hi_x = min(a, b), max(a, b)
+                span = hi_x - lo_x
+                if span < 2e-6:
+                    break
+                if abs(ub - ua) < 1e-9:
+                    m = 0.5 * (a + b)
+                else:
+                    m = a + (b - a) * (target - ua) / (ub - ua)
+                    if not (lo_x + 0.05 * span <= m <= hi_x - 0.05 * span):
+                        m = 0.5 * (a + b)
+                m = float(min(max(m, DH_MIN), DH_MAX))
+                raw, um = measure_at(m, ua)
+                print(f"  secant delta_hold {m:.5f}  phi_2Q {raw:+.4f}  (err {wrap(raw - target):+.4f})",
+                      flush=True)
+                rows.append([m, raw, um])
+                if abs(wrap(raw - target)) < 0.006:
+                    break
+                if (um - target) * (ua - target) <= 0:
+                    b, ub = m, um
+                else:
+                    a, ua = m, um
+        best_row = min(rows, key=lambda r: abs(wrap(r[1] - target)))
+        dh = float(best_row[0])
+    elif abs(wrap(best_coarse[1] - math.pi)) <= TUNE_CONFIRM_TOL:
+        # No strict sign bracket, but a grid point already sits within confirmation tolerance.
+        dh = float(best_coarse[0])
+    else:
         raise RuntimeError(
             f"no hold detuning brackets phi_2Q = pi (mod 2pi) in "
-            f"[{DH_MIN:.4f}, {DH_MAX:.4f}]; closest {best[2]:.3f}")
-    a, ua = rows[bracket][0], rows[bracket][2]
-    b, ub = rows[bracket + 1][0], rows[bracket + 1][2]
-
-    # Guarded secant/bisection strictly inside the bracket [a, b] within [DH_MIN, DH_MAX].
-    if min(abs(wrap(ua - target)), abs(wrap(ub - target))) >= 0.006:
-        for _ in range(6):
-            lo_x, hi_x = min(a, b), max(a, b)
-            span = hi_x - lo_x
-            if span < 2e-6:
-                break
-            if abs(ub - ua) < 1e-9:
-                m = 0.5 * (a + b)
-            else:
-                m = a + (b - a) * (target - ua) / (ub - ua)
-                if not (lo_x + 0.05 * span <= m <= hi_x - 0.05 * span):
-                    m = 0.5 * (a + b)
-            m = float(min(max(m, DH_MIN), DH_MAX))
-            raw, um = measure_at(m, ua)
-            print(f"  secant delta_hold {m:.5f}  phi_2Q {raw:+.4f}  (err {wrap(raw - target):+.4f})",
-                  flush=True)
-            rows.append([m, raw, um])
-            if abs(wrap(raw - target)) < 0.006:
-                break
-            if (um - target) * (ua - target) <= 0:
-                b, ub = m, um
-            else:
-                a, ua = m, um
-    best_row = min(rows, key=lambda r: abs(wrap(r[1] - target)))
-    dh = float(best_row[0])
+            f"[{DH_MIN:.4f}, {DH_MAX:.4f}]; closest {best_coarse[2]:.3f}"
+        )
 
     checked = []
     for _ in range(2):
@@ -832,10 +1012,14 @@ def stage_tune() -> dict:
             f"confirmation shots at delta_hold={dh:.6f} failed phase tolerance: "
             f"mean_err={mean_err:.4f} rad, max_err={max_err:.4f} rad"
         )
-    out = {"delta_hold": dh, "verify": checked,
-           "phi_2q_tuned": float(mean_phi),
-           "confirm_mean_err_rad": float(mean_err),
-           "scan": rows}
+    out = {
+        "schema_version": SCHEMA_VERSION,
+        "delta_hold": dh,
+        "verify": checked,
+        "phi_2q_tuned": float(mean_phi),
+        "confirm_mean_err_rad": float(mean_err),
+        "scan": rows,
+    }
     save("tune.json", out)
     return out
 
@@ -846,15 +1030,19 @@ def stage_verify(delta_hold: float) -> dict:
     raw_programmed = predistort(intended, line)
     programmed = quantize_dac(raw_programmed)
     diag = waveform_diagnostics(intended, raw_programmed, programmed, line)
-    out = {"delta_hold": delta_hold, "gate_time_ns": len(intended) * DT}
+    out = {
+        "schema_version": SCHEMA_VERSION,
+        "delta_hold": delta_hold,
+        "gate_time_ns": len(intended) * DT,
+    }
     out.update(diag)
     out["fingerprint"] = _waveform_fingerprint(delta_hold, intended, programmed)
 
-    if diag["dac_clipped_samples"] > 0 or diag["predistortion_residual"] > VERIFY_RESIDUAL_MAX:
+    if not diag["net_zero_satisfied"]:
         raise RuntimeError(
-            f"DAC saturation or predistortion residual out of bounds: "
+            f"DAC saturation, predistortion residual, or net-zero area out of bounds: "
             f"clipped={diag['dac_clipped_samples']}, peak={diag['dac_peak_raw']:.4f}, "
-            f"residual={diag['predistortion_residual']:.4f}"
+            f"residual={diag['predistortion_residual']:.4f}, area={diag['realized_area_ns']:.4e}"
         )
 
     leak_total, per = 0.0, {}
@@ -873,7 +1061,23 @@ def stage_verify(delta_hold: float) -> dict:
             leak_total += value
     out["leakage"] = leak_total / 4.0
     out["leakage_per_input"] = per
-    out["phi_2q"] = phi2q(programmed)
+    phi_meas = phi2q(programmed)
+    phi_err = abs(wrap(phi_meas - math.pi))
+    if phi_err > 2.0 * TUNE_CONFIRM_TOL:
+        phi_retry = phi2q(programmed)
+        phi_meas = math.atan2(
+            math.sin(phi_meas) + math.sin(phi_retry),
+            math.cos(phi_meas) + math.cos(phi_retry),
+        )
+        phi_err = abs(wrap(phi_meas - math.pi))
+        if phi_err > 2.0 * TUNE_CONFIRM_TOL:
+            raise RuntimeError(
+                f"verification conditional phase out of tolerance: "
+                f"phi_2q={phi_meas:+.4f} (err {phi_err:.4f} rad)"
+            )
+    out["phi_2q"] = float(phi_meas)
+    out["phi_2q_err_rad"] = float(phi_err)
+    out["cz_verified"] = bool(diag["net_zero_satisfied"] and phi_err <= 2.0 * TUNE_CONFIRM_TOL)
     out["phi_10"] = four_projection(programmed, False)
     out["phi_01"] = four_projection(programmed, False, probe="q2")
     out["idle_zz_khz"] = idle_zz_khz(STATE_DATA["coupler_idle_flux"], idle_ns=4000.0)
@@ -893,12 +1097,19 @@ def stage_submit() -> dict:
     verify = STATE_DATA["verify"]
     expected_fp = _waveform_fingerprint(delta_hold, intended, programmed)
     if (
-        verify.get("fingerprint") != expected_fp
+        verify.get("schema_version") != SCHEMA_VERSION
+        or verify.get("fingerprint") != expected_fp
         or abs(float(verify.get("delta_hold", float("nan"))) - float(delta_hold)) > 1e-12
     ):
         raise RuntimeError(
             "verify.json does not match current calibration/tune waveform; "
             "re-run verify before submit"
+        )
+    phi_err = abs(wrap(float(verify.get("phi_2q", 0.0)) - math.pi))
+    if not verify.get("cz_verified") or phi_err > 2.0 * TUNE_CONFIRM_TOL:
+        raise RuntimeError(
+            f"verify.json did not pass CZ acceptance check (phi_2q err {phi_err:.4f} rad); "
+            "re-tune and re-verify before submit"
         )
     gate_t = len(intended) * DT
     j = STATE_DATA.get("j_mhz", STATE_DATA["j_chevron_mhz"])
@@ -908,7 +1119,7 @@ def stage_submit() -> dict:
             "All device values measured on this cooldown through the task MCP service: a "
             "2-D |11>-|02> chevron (alpha_2, crossing flux, J), a coupler-flux scan of the "
             "static ZZ (decoupling null), and a square-step cryoscope on the sweet-spot arc "
-            f"(N=1..{CRYO_N}, {CRYO_SHOTS} shots per quadrature) fitted with a separable "
+            f"(N=1..{CRYO_N} plus sparse tail, {CRYO_SHOTS} shots per quadrature) fitted with a separable "
             "non-linear least squares over a bank of two discrete first-order poles with the "
             "model weight pinned to one. The CZ is a mirrored net-zero fast-adiabatic "
             "trajectory at the measured crossing plus a hold detuning, predistorted with the "
@@ -987,6 +1198,19 @@ def _populate_chevron(chev: dict) -> None:
     STATE_DATA["j_chevron_mhz"] = chev["j_chevron_mhz"]
 
 
+def _load_rabi_j() -> float:
+    try:
+        rabi = load("rabi.json")
+    except OSError:
+        return float(STATE_DATA["j_chevron_mhz"])
+    if rabi.get("schema_version") == SCHEMA_VERSION:
+        return float(rabi["j_mhz"])
+    # Legacy rabi.json (pre-schema v2) stored J = f_mhz / sqrt(2); recompute from f_mhz.
+    if "f_mhz" in rabi:
+        return float(rabi["f_mhz"]) / (2.0 * math.sqrt(2.0))
+    return float(STATE_DATA["j_chevron_mhz"])
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", nargs="?", default="all",
@@ -1011,11 +1235,19 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if stage == "chevron":
+        try:
+            _populate_cryo(load("cryo.json"))
+        except OSError:
+            pass
         print("[3/6] |11>-|02> chevron: alpha_2 and the crossing", flush=True)
         _populate_chevron(stage_chevron())
         return 0
 
     if stage == "rabi":
+        try:
+            _populate_cryo(load("cryo.json"))
+        except OSError:
+            pass
         _populate_chevron(load("chevron.json"))
         print("[4/6] avoided-crossing Rabi: J at the gate bias", flush=True)
         STATE_DATA["j_mhz"] = stage_rabi(STATE_DATA["crossing_flux"])["j_mhz"]
@@ -1041,10 +1273,7 @@ def main(argv: list[str] | None = None) -> int:
         _populate_idle(load("idle.json"))
         _populate_cryo(load("cryo.json"))
         _populate_chevron(load("chevron.json"))
-        try:
-            STATE_DATA["j_mhz"] = load("rabi.json")["j_mhz"]
-        except OSError:
-            STATE_DATA["j_mhz"] = STATE_DATA["j_chevron_mhz"]
+        STATE_DATA["j_mhz"] = _load_rabi_j()
         STATE_DATA["delta_hold"] = load("tune.json")["delta_hold"]
         STATE_DATA["verify"] = load("verify.json")
         stage_submit()

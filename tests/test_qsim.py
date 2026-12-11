@@ -190,3 +190,23 @@ def test_qsim_batch_resilience_and_disconnect_handling(monkeypatch, tmp_path, ca
     drop_rows = [json.loads(line) for line in drop_out.read_text().splitlines()]
     assert len(drop_rows) == 3
     assert drop_rows[2]["skipped"] is True
+
+
+def test_qsim_fatal_transport_classifier_handles_mcp_and_httpx_errors():
+    class _ErrData:
+        code = -32000
+
+    class McpError(Exception):
+        def __init__(self):
+            self.error = _ErrData()
+
+    class RemoteProtocolError(Exception):
+        pass
+
+    assert qsim._is_fatal_transport_error(McpError())
+    assert qsim._is_fatal_transport_error(RemoteProtocolError("server disconnected"))
+    assert not qsim._is_fatal_transport_error(RuntimeError("tool logic error"))
+    # Wrapped transport cause should also be recognized
+    wrapper = RuntimeError("call failed")
+    wrapper.__cause__ = RemoteProtocolError("stream reset")
+    assert qsim._is_fatal_transport_error(wrapper)

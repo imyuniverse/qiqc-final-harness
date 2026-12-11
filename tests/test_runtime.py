@@ -29,6 +29,8 @@ def _base_env(tmp_path: pathlib.Path, bin_dir: pathlib.Path) -> dict[str, str]:
     task_file = tmp_path / "task.md"
     task_file.write_text("Solve the test quantum task.\n")
     env = os.environ.copy()
+    for inherited in ("CODEX_HOME", "DSH_HOME", "PI_CODING_AGENT_DIR"):
+        env.pop(inherited, None)
     env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
     env["QIQC_TASK_INPUT"] = str(task_file)
     env["QIQC_MODEL_URL"] = "https://gateway.test/v1/chat/completions"

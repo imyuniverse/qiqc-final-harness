@@ -62,12 +62,30 @@ def _validate_plan(plan: object, parser: argparse.ArgumentParser) -> list[dict]:
     return plan
 
 
-def _is_fatal_transport_error(exc: Exception) -> bool:
-    return isinstance(exc, (ConnectionError, EOFError, BrokenPipeError)) or type(exc).__name__ in (
+def _is_fatal_transport_error(exc: BaseException, _depth: int = 0) -> bool:
+    if _depth > 4:
+        return False
+    if isinstance(exc, (ConnectionError, EOFError, BrokenPipeError)):
+        return True
+    if type(exc).__name__ in (
         "ClosedResourceError",
         "BrokenResourceError",
         "EndOfStream",
-    )
+        "RemoteProtocolError",
+        "ReadError",
+        "WriteError",
+        "ConnectError",
+        "NetworkError",
+    ):
+        return True
+    # MCP SDK McpError carries ErrorData(code=CONNECTION_CLOSED == -32000).
+    err_data = getattr(exc, "error", None)
+    if getattr(err_data, "code", None) == -32000:
+        return True
+    for linked in (getattr(exc, "__cause__", None), getattr(exc, "__context__", None)):
+        if linked is not None and linked is not exc and _is_fatal_transport_error(linked, _depth + 1):
+            return True
+    return False
 
 
 def _error_preview(payload: dict, limit: int = 120) -> str:
