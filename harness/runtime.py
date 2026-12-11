@@ -14,10 +14,22 @@ def main():
     kind = aliases.get(manifest.get("runtime") or manifest.get("adapter"))
     if kind not in ("codex", "deepseek-harness", "pi-agent"):
         raise SystemExit("harness.json runtime must be codex, deepseek or pi")
-    required = ("QIQC_TASK_INPUT", "QIQC_MODEL_URL", "QIQC_MODEL_TOKEN", "QIQC_MODEL")
+    required = (
+        "QIQC_TASK_INPUT",
+        "QIQC_MODEL_URL",
+        "QIQC_MODEL_TOKEN",
+        "QIQC_MODEL",
+        "QIQC_AGENT_TIMEOUT",
+    )
     for name in required:
         if not os.environ.get(name):
             raise SystemExit(name + " is required")
+    try:
+        timeout_s = float(os.environ["QIQC_AGENT_TIMEOUT"])
+        if timeout_s <= 0:
+            raise ValueError
+    except ValueError:
+        raise SystemExit("QIQC_AGENT_TIMEOUT must be a positive number")
     prompt = pathlib.Path(os.environ["QIQC_TASK_INPUT"]).read_text()
     url = os.environ["QIQC_MODEL_URL"].rstrip("/")
     for suffix in ("/responses", "/chat/completions"):
@@ -239,7 +251,7 @@ def main():
             # The trusted runner stops the complete process group at the native
             # budget. Leave time for that stop instead of racing it and turning
             # a valid timeout into a Python adapter failure.
-            timeout=int(env["QIQC_AGENT_TIMEOUT"]) + 10,
+            timeout=timeout_s + 10,
         )
     if kind != "codex":
         # Native runtime transcript remains authoritative; this file is only a transcript pointer.
@@ -248,7 +260,10 @@ def main():
             + "\n"
         )
     if result.returncode == 0:
-        from terminal import successful_terminal
+        try:
+            from terminal import successful_terminal
+        except ImportError:
+            from harness.terminal import successful_terminal
 
         rows = []
         with trace.open() as stream:
@@ -278,9 +293,6 @@ def main():
                 )
                 return 0
             if any(row.get("type") in ("turn.failed", "error") for row in rows):
-                print("Native CLI reported a model/provider error", file=sys.stderr)
-                return 1
-            if kind == "deepseek-harness" and any(row.get("type") == "error" for row in rows):
                 print("Native CLI reported a model/provider error", file=sys.stderr)
                 return 1
             if kind == "pi-agent":

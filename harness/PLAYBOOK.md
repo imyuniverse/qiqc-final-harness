@@ -18,16 +18,19 @@ so a later stage reuses earlier measurements instead of re-spending shots.
 ## Stage 1 — coupler decoupling null (`idle`)
 
 Static-ZZ Ramsey: q1 in `|+>`, q2 in `|0>` or `|1>`, a 2 µs idle, four projections
-per branch. Scan the coupler flux over [0.245, 0.290] and take the minimum of the
-conditional phase, refined by a parabola. This is the bias where `J_eff` and
-`zeta` both vanish, i.e. the idle parking spot.
+per branch. Scan the coupler flux over [0.245, 0.290], refine the zero crossing on
+the signed ZZ curve (with a signed quadratic fallback if ZZ does not change sign),
+and confirm the refined bias with a measurement. This is the bias where `J_eff`
+and `zeta` both vanish, i.e. the idle parking spot.
 
 ## Stage 2 — flux-line settling (`cryo`)
 
 Square-step cryoscope on the quadratic sweet-spot arc: q1 in `|+>`, N samples of
-0.20 Φ₀, then `ry(±π/2)` / `rx(±π/2)`; N = 1…100 at 8192 shots per quadrature,
+0.20 Φ₀, then `ry(+π/2)` / `rx(+π/2)`; `N` and shots scale with `QIQC_AGENT_TIMEOUT`
+(up to `N = 1…64` at 4096 shots per quadrature for budgets ≥ 3000 s),
 with the coupler parked at the decoupling null so the drive is single-qubit.
-The two quadrature means fix the common readout offset, `atan2` gives θ(N), and a
+A least-squares circle fit on the two quadratures fixes the readout center
+(immune to non-integer oscillation periods), `atan2` gives θ(N), and a
 separable non-linear least squares fits two discrete first-order poles
 
     s[n] = 1 - Σ_k A_k (1 - α_k)^n ,  α_k = Δt / (τ_k + Δt),  Δt = 0.4 ns
@@ -39,7 +42,7 @@ pole banks whose inverse is not minimum-phase.
 ## Stage 3 — `|11>-|02>` crossing (`chevron`) and the gap (`rabi`)
 
 A 2-D chevron: prepare `|11>`, hold a square flux pulse for 10…120 ns, read the
-`q2 -> 2` population, over eleven fluxes spanning [0.264, 0.274]. Fitting
+`q2 -> 2` population, over 5–9 fluxes (budget-scaled) spanning [0.264, 0.274]. Fitting
 `P(t) = ½ - ½cos(2πΩt)` with `Ω(Φ) = sqrt((ω₁(Φ) - ω₂ - α₂)² + 2J²)` returns the
 crossing (hence `α₂`, `Φ_cross`) and a cross-check on `J`. A smooth-ramp Rabi at
 the crossing then measures the `|11>-|02>` rate directly, `J = f/√2`, at the
@@ -69,7 +72,7 @@ data itself, which is what makes it robust to a ±10 MHz error in `α₂`.
 
 ## Stage 6 — verification and submission (`verify`, `submit`)
 
-Leakage from the four computational inputs (level 2 on either qubit), `φ₂Q`,
+Leakage from the four computational inputs (`q2 -> 2` channel), `φ₂Q`,
 the two single-qubit phases (`φ₀₁`, `φ₁₀`) that become the virtual-Z corrections,
 and the static ZZ at the idle bias. Then `stage_a` / `stage_b` / `stage_c` are
 assembled and pushed through the task's own `submit_final_answer`.

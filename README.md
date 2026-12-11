@@ -6,9 +6,11 @@ Team **Universal** · entrant **Ma Yuzhe**.
 Full evaluation: **26 / 39 tasks**, average 3356 s per task.
 Public tasks: 3 / 5 (logical CNOT decoder, Hamiltonian learning, net-zero CZ).
 
-The evaluated archive is frozen in `artifacts/` and every runtime file in it is
-byte-identical to this working tree. See [SUBMISSION.md](SUBMISSION.md) for the
-SHA-256, then check it with `shasum -a 256 -c SHA256SUMS.txt`.
+The evaluated archive is frozen in `artifacts/` and tagged at `v1.0.0` (every
+runtime file in `v1.0.0` is byte-identical to the archive; check it via
+`git checkout v1.0.0 && shasum -a 256 -c SHA256SUMS.txt`). Subsequent commits
+on `main` contain post-competition bug fixes and local tests. See
+[SUBMISSION.md](SUBMISSION.md) for the archive SHA-256 and inventory.
 
 ## Design
 
