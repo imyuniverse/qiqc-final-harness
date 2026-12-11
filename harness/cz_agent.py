@@ -1170,11 +1170,20 @@ def stage_submit() -> dict:
     )
     mean_err = abs(wrap(phi_mean - math.pi))
     max_err = max(abs(wrap(float(p) - math.pi)) for p in phi_samples)
+    phi_stored = float(verify.get("phi_2q", float("nan")))
+    phi_consistent = math.isfinite(phi_stored) and abs(wrap(phi_stored - phi_mean)) <= 1e-6
     leak_avg = float(verify.get("leakage", 1.0))
-    leak_11 = float((verify.get("leakage_per_input") or {}).get("11", 1.0))
+    leak_per = verify.get("leakage_per_input") or {}
+    leak_11 = float(leak_per.get("11", 1.0))
+    leak_consistent = (
+        all(k in leak_per for k in ("00", "01", "10", "11"))
+        and abs(leak_avg - sum(float(leak_per[k]) for k in ("00", "01", "10", "11")) / 4.0) <= 1e-9
+    )
     if (
         not verify.get("cz_verified")
         or not verify.get("net_zero_satisfied")
+        or not phi_consistent
+        or not leak_consistent
         or mean_err > TUNE_CONFIRM_TOL
         or max_err > 2.0 * TUNE_CONFIRM_TOL
         or leak_avg > VERIFY_LEAKAGE_MAX

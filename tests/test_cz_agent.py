@@ -509,11 +509,16 @@ def test_verify_and_submit_gates_saturation_leakage_opposing_phases_gate_flux_an
     _bind_device(monkeypatch, tmp_path, device, budget_s=600.0)
     assert cz_agent.main(["verify"]) == 0
 
-    # 6) Tampering verify.json with opposing raw phase samples or high leakage must fail submit
+    # 6) Tampering verify.json with opposing raw phase samples, mismatched phi_2q, or high leakage must fail submit
     v_path = cz_agent.STATE / "verify.json"
     v_good = json.loads(v_path.read_text())
     v_bad_phi = dict(v_good, phi_2q_samples=[math.pi - 1.0, -math.pi + 1.0], phi_2q=math.pi)
     v_path.write_text(json.dumps(v_bad_phi))
+    with pytest.raises(RuntimeError, match="CZ acceptance check"):
+        cz_agent.main(["submit"])
+
+    v_mismatch_phi = dict(v_good, phi_2q=0.0)
+    v_path.write_text(json.dumps(v_mismatch_phi))
     with pytest.raises(RuntimeError, match="CZ acceptance check"):
         cz_agent.main(["submit"])
 
