@@ -269,9 +269,37 @@ def test_runtime_submission_log_guards_trailing_provider_error(tmp_path):
     proc_fail = subprocess.run(["sh", str(codex_run_sh)], env=env, capture_output=True, text=True)
     assert proc_fail.returncode == 1
 
-    # With a fresh accepted submission during this run -> exit 0 so verifier scores it
+    # With a fresh accepted final submission during this run -> exit 0 so verifier scores it
     env["WRITE_SUB"] = "1"
     proc_ok = subprocess.run(["sh", str(codex_run_sh)], env=env, capture_output=True, text=True)
     assert proc_ok.returncode == 0, proc_ok.stderr
     assert "Accepted MCP submission was logged" in proc_ok.stderr
+
+
+def test_runtime_submit_job_does_not_mask_provider_error(tmp_path):
+    """P0 regression: calling submit_job via qsim followed by provider 502 error must exit 1."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    script = bin_dir / "dsh"
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys, time\n"
+        f"sys.path.insert(0, {str(REPO_ROOT / 'harness')!r})\n"
+        "import qsim\n"
+        "# Even if qsim._record_submission is invoked for submit_job with a job_id payload,\n"
+        "# it must not write a final submission record.\n"
+        "qsim._record_submission('submit_job', False, {'content': [{'type': 'text', 'text': json.dumps({'job_id': 'j1'})}]})\n"
+        "# Even if a legacy/external caller wrote a submit_job entry directly to the log,\n"
+        "# runtime._has_accepted_submission must reject non-final submission tool names.\n"
+        "with open(os.environ['QIQC_SUBMISSION_LOG'], 'a') as f:\n"
+        "    f.write(json.dumps({'ts': time.time(), 'tool': 'submit_job', 'ok': True}) + '\\n')\n"
+        "print(json.dumps({'type': 'error', 'message': '502'}), flush=True)\n"
+    )
+    script.chmod(script.stat().st_mode | stat.S_IXUSR)
+
+    env = _base_env(tmp_path, bin_dir)
+    proc = subprocess.run(["sh", str(RUN_SH)], env=env, capture_output=True, text=True)
+    assert proc.returncode == 1
+    assert "model/provider error" in proc.stderr
+
 

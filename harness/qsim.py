@@ -162,9 +162,56 @@ def resolve_result_artifact(res: dict) -> dict:
     raise FileNotFoundError(f"Result artifact not readable: {rel}")
 
 
-def _record_submission(tool_name: str, is_error: bool) -> None:
-    if is_error or not tool_name.lower().startswith("submit"):
+_NON_FINAL_SUBMIT_PREFIXES = (
+    "job",
+    "circuit",
+    "pulse",
+    "batch",
+    "run",
+    "sim",
+    "experiment",
+    "measure",
+    "probe",
+    "sweep",
+    "shot",
+    "workflow",
+)
+_FINAL_SUBMIT_TOKENS = (
+    "final",
+    "answer",
+    "solution",
+    "submission",
+    "prediction",
+    "estimate",
+    "verdict",
+    "report",
+)
+
+
+def is_final_submission_tool(tool_name: str) -> bool:
+    """Return True only for final-answer submission tools, excluding async job launchers."""
+    low = str(tool_name or "").strip().lower()
+    if not low.startswith("submit"):
+        return False
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", low) if tok]
+    if any(
+        tok.startswith(prefix)
+        for tok in tokens
+        for prefix in _NON_FINAL_SUBMIT_PREFIXES
+    ):
+        return False
+    return low == "submit" or any(tok in _FINAL_SUBMIT_TOKENS for tok in tokens)
+
+
+def _record_submission(tool_name: str, is_error: bool, payload: dict | None = None) -> None:
+    if is_error or not is_final_submission_tool(tool_name):
         return
+    if payload is not None:
+        data = extract_tool_data(payload)
+        if isinstance(data, dict) and data.get("job_id"):
+            status = str(data.get("status", "")).lower()
+            if status not in {"accepted", "submitted", "complete", "completed", "succeeded", "done"}:
+                return
     log_path = os.environ.get("QIQC_SUBMISSION_LOG")
     if not log_path:
         return
@@ -172,7 +219,9 @@ def _record_submission(tool_name: str, is_error: bool) -> None:
         path = pathlib.Path(log_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a") as sink:
-            sink.write(json.dumps({"ts": time.time(), "tool": tool_name, "ok": True}) + "\n")
+            sink.write(
+                json.dumps({"ts": time.time(), "tool": tool_name, "ok": True, "final": True}) + "\n"
+            )
     except OSError:
         pass
 
@@ -267,13 +316,19 @@ class QSimClient:
 
     async def __aenter__(self) -> QSimClient:
         client, ClientSession = _session_factory()
-        self._transport_cm = client(self.url)
-        streams = await self._transport_cm.__aenter__()
-        reader, writer = streams[0], streams[1]
-        self._session_cm = ClientSession(reader, writer)
-        self.session = await self._session_cm.__aenter__()
-        await self.session.initialize()
-        return self
+        transport_cm = client(self.url)
+        streams = await transport_cm.__aenter__()
+        self._transport_cm = transport_cm
+        try:
+            reader, writer = streams[0], streams[1]
+            session_cm = ClientSession(reader, writer)
+            self.session = await session_cm.__aenter__()
+            self._session_cm = session_cm
+            await self.session.initialize()
+            return self
+        except BaseException:
+            await self.__aexit__(*sys.exc_info())
+            raise
 
     async def __aexit__(self, exc_type, exc, tb) -> bool:
         try:
@@ -291,11 +346,18 @@ class QSimClient:
         result = await self.session.list_tools()
         return result.model_dump(mode="json")
 
-    async def call_tool(self, name: str, arguments: dict | None = None) -> tuple[dict, bool]:
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict | None = None,
+        *,
+        record_submission: bool = True,
+    ) -> tuple[dict, bool]:
         result = await self.session.call_tool(name, arguments or {})
         payload = result.model_dump(mode="json")
         is_error = bool(getattr(result, "isError", False))
-        _record_submission(name, is_error)
+        if record_submission:
+            _record_submission(name, is_error, payload=payload)
         return payload, is_error
 
     async def wait_job(
@@ -310,7 +372,9 @@ class QSimClient:
         terminal_ok = {"complete", "completed", "succeeded", "done"}
         terminal_err = {"failed", "error", "cancelled", "canceled"}
         while True:
-            payload, is_err = await self.call_tool(poll_tool, {"job_id": job_id})
+            payload, is_err = await self.call_tool(
+                poll_tool, {"job_id": job_id}, record_submission=False
+            )
             if is_err:
                 raise RuntimeError(f"{poll_tool} returned error for {job_id}: {payload}")
             data = extract_tool_data(payload)
@@ -334,7 +398,7 @@ class QSimClient:
         poll_interval: float = 0.2,
         timeout: float = 900.0,
     ) -> dict:
-        payload, is_err = await self.call_tool(tool, arguments or {})
+        payload, is_err = await self.call_tool(tool, arguments or {}, record_submission=False)
         if is_err:
             raise RuntimeError(f"{tool} returned error: {payload}")
         started = extract_tool_data(payload)

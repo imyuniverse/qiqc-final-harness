@@ -22,9 +22,20 @@ def _is_cz_task(task_text):
 
 
 def _has_accepted_submission(log_path, since_ts):
-    """Return True if an accepted MCP submission was logged during this run."""
+    """Return True if an accepted final-answer MCP submission was logged during this run."""
     if not log_path.is_file():
         return False
+    try:
+        from qsim import is_final_submission_tool
+    except ImportError:
+        try:
+            from harness.qsim import is_final_submission_tool
+        except ImportError:
+            is_final_submission_tool = lambda name: str(name or "").strip().lower() in (
+                "submit",
+                "submit_final_answer",
+                "submit_answer",
+            )
     try:
         for line in log_path.read_text().splitlines():
             if not line.strip():
@@ -36,6 +47,8 @@ def _has_accepted_submission(log_path, since_ts):
             if (
                 isinstance(rec, dict)
                 and rec.get("ok") is True
+                and rec.get("final", True) is True
+                and is_final_submission_tool(rec.get("tool", ""))
                 and float(rec.get("ts", 0.0)) >= since_ts - 1.0
             ):
                 return True

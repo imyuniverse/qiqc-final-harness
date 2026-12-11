@@ -236,3 +236,110 @@ def test_bootstrap_ci_budget_and_benchmark_and_map(monkeypatch):
     assert res_par == [4, 9, 16, 25, 36]
     assert stats_par["n_items"] == 5
     assert stats_par["first_s"] >= 0.001
+
+
+def _fail_on_three(x: int) -> int:
+    time.sleep(0.005)
+    if x == 3:
+        raise ValueError("business failure on 3")
+    return x * 2
+
+
+def test_p1_regressions_dof_negative_ts_business_exc_and_rk4_stability():
+    from scipy.integrate import solve_ivp
+    from scipy.linalg import expm
+
+    # P1#3: dof <= 0 without absolute_sigma must report true dof and NaN cov/sigma
+    fit_eq = qlib.fit_with_uncertainty(lambda p: np.array([p[0] - 1.0, p[1] - 2.0]), [0.0, 0.0])
+    assert fit_eq["dof"] == 0
+    assert math.isnan(fit_eq["chi2_red"])
+    assert np.all(np.isnan(fit_eq["cov"]))
+    assert np.all(np.isnan(fit_eq["sigma"]))
+
+    # With known sigma_y (absolute_sigma=True) and m == p, covariance is still well-defined
+    fit_abs = qlib.fit_with_uncertainty(
+        lambda p: np.array([p[0] - 1.0, p[1] - 2.0]), [0.0, 0.0], sigma_y=0.5
+    )
+    assert fit_abs["dof"] == 0
+    assert np.allclose(fit_abs["sigma"], [0.5, 0.5], atol=1e-6)
+
+    # Underdetermined m < p is always NaN
+    fit_under = qlib.fit_with_uncertainty(lambda p: np.array([p[0] + p[1] - 3.0]), [0.0, 0.0], sigma_y=0.5)
+    assert fit_under["dof"] == -1
+    assert np.all(np.isnan(fit_under["sigma"]))
+
+    # P1#4: fit_damped_cosine on negative start times converts amp and sigma["amp"] back to t=0
+    rng = np.random.default_rng(99)
+    ts_neg = np.linspace(-10.0, 40.0, 121)
+    true_off, true_amp0, true_f, true_phi, true_t2 = 0.5, 0.4, 0.05, 0.3, 50.0
+    ys_neg = (
+        true_off
+        + true_amp0 * np.exp(-ts_neg / true_t2) * np.cos(2.0 * np.pi * true_f * ts_neg + true_phi)
+        + rng.normal(0.0, 0.002, size=ts_neg.size)
+    )
+    dc_neg = qlib.fit_damped_cosine(ts_neg, ys_neg, sigma_y=0.002)
+    assert dc_neg["success"]
+    assert dc_neg["amp"] == pytest.approx(true_amp0, abs=0.01)
+    assert dc_neg["t2"] == pytest.approx(true_t2, rel=0.05)
+    assert math.isfinite(dc_neg["sigma"]["amp"]) and dc_neg["sigma"]["amp"] > 0
+
+    # P1#5: benchmark_and_map must propagate business exceptions directly (not swallow & rerun serially)
+    with pytest.raises(ValueError, match="business failure on 3"):
+        qlib.benchmark_and_map(
+            _fail_on_three, [1, 2, 3, 4, 5], max_workers=2, min_parallel_items=4, min_item_time_s=0.001
+        )
+
+    # P1#6a: propagate_lindblad_rk4 raises FloatingPointError on stiff large-step instability
+    p = qlib.paulis()
+    with pytest.raises(FloatingPointError):
+        qlib.propagate_lindblad_rk4(
+            0.5 * p["Z"],
+            [math.sqrt(50.0) * p["sm"]],
+            np.array([0.0, 1.0], dtype=np.complex128),
+            np.linspace(0.0, 5.0, 6),
+        )
+
+    # P1#6b: Cross-check time-dependent h_func(t) & non-uniform t_grid against scipy solve_ivp DOP853
+    c_ops = [math.sqrt(1.0 / 30.0) * p["sm"], math.sqrt(1.0 / 80.0) * p["Z"]]
+
+    def h_td(t_ns: float) -> np.ndarray:
+        return 0.04 * math.cos(0.15 * t_ns) * p["Z"] + 0.03 * math.sin(0.2 * t_ns) * p["X"]
+
+    psi0 = np.array([math.cos(0.4), math.sin(0.4) * np.exp(0.5j)], dtype=np.complex128)
+    rho0 = np.outer(psi0, psi0.conj())
+    # Strictly increasing non-uniform grid
+    t_grid = np.concatenate([np.linspace(0.0, 4.0, 81), np.linspace(4.0, 12.0, 121)[1:]])
+    traj_rk4 = qlib.propagate_lindblad_rk4(h_td, c_ops, rho0, t_grid)
+
+    def _ode_rhs(t_val: float, y_flat: np.ndarray) -> np.ndarray:
+        r = y_flat.reshape((2, 2))
+        h_m = h_td(t_val)
+        dr = -1.0j * 2.0 * np.pi * (h_m @ r - r @ h_m)
+        for c in c_ops:
+            cd = c.conj().T
+            cdc = cd @ c
+            dr = dr + c @ r @ cd - 0.5 * (cdc @ r + r @ cdc)
+        return dr.ravel()
+
+    sol = solve_ivp(
+        _ode_rhs,
+        (float(t_grid[0]), float(t_grid[-1])),
+        rho0.ravel(),
+        method="DOP853",
+        t_eval=t_grid,
+        rtol=1e-11,
+        atol=1e-13,
+    )
+    assert sol.success
+    traj_dop = sol.y.T.reshape((-1, 2, 2))
+    assert np.max(np.abs(traj_rk4 - traj_dop)) < 1e-7
+
+    # Independent scipy.linalg.expm cross-check for propagate_pwc with time-varying non-commuting slices
+    dt_ns = 0.25
+    h_slices = np.array([h_td(k * dt_ns) for k in range(40)], dtype=np.complex128)
+    u_pwc = qlib.propagate_pwc(h_slices, dt_ns)
+    u_expm = np.eye(2, dtype=np.complex128)
+    for h_m in h_slices:
+        u_expm = expm(-1.0j * 2.0 * np.pi * h_m * dt_ns) @ u_expm
+    assert np.max(np.abs(u_pwc - u_expm)) < 1e-13
+

@@ -53,7 +53,8 @@
 - Automatic stdout spillover guard (`--max-chars` /
   `QIQC_MAX_STDOUT_CHARS`, default 16 KB -> `QIQC_OUT_DIR`), live
   `[budget]` status line on `stderr`, and `QIQC_SUBMISSION_LOG` tracking
-  for accepted `submit*` calls.
+  for accepted final-answer submission calls (excluding async job/circuit
+  launchers such as `submit_job` and `run-job`).
 - Supports both MCP Python SDK 1.x (3-tuple) and 2.x (2-tuple) streams.
 
 ### `harness.json`

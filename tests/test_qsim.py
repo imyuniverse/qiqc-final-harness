@@ -368,19 +368,71 @@ def test_qsim_submission_log_recording(monkeypatch, tmp_path):
     monkeypatch.setenv("QIQC_SUBMISSION_LOG", str(sub_log))
 
     def handler(name, args):
-        if name == "submit_bad":
+        if name == "submit_bad_answer":
             return _FakeResult({"isError": True}, is_error=True)
+        if name in ("submit_job", "submit_circuit", "submit_pulse"):
+            return _FakeResult({"content": [{"type": "text", "text": json.dumps({"job_id": "j1"})}]})
+        if name == "get_job_result":
+            return _FakeResult(
+                {"content": [{"type": "text", "text": json.dumps({"status": "complete", "data": {"ok": 1}})}]}
+            )
         return _FakeResult({"ok": True})
 
     _patch_mcp(monkeypatch, handler)
 
+    # Non-final job/circuit/pulse submission tools and run-job must NEVER write to QIQC_SUBMISSION_LOG
     assert asyncio.run(qsim.main(["call", "ping", "{}"])) == 0
-    assert asyncio.run(qsim.main(["call", "submit_bad", "{}"])) == 1
+    assert asyncio.run(qsim.main(["call", "submit_job", "{}"])) == 0
+    assert asyncio.run(qsim.main(["call", "submit_circuit", "{}"])) == 0
+    assert asyncio.run(qsim.main(["call", "submit_pulse", "{}"])) == 0
+    assert asyncio.run(qsim.main(["--poll-interval", "0.001", "run-job", "submit_job", "{}"])) == 0
+    assert asyncio.run(qsim.main(["call", "submit_bad_answer", "{}"])) == 1
     assert not sub_log.exists()
 
+    # Final answer submission IS recorded
     assert asyncio.run(qsim.main(["call", "submit_final_answer", "{}"])) == 0
     lines = [json.loads(line) for line in sub_log.read_text().splitlines()]
     assert len(lines) == 1
     assert lines[0]["tool"] == "submit_final_answer"
     assert lines[0]["ok"] is True
+    assert lines[0]["final"] is True
+
+
+def test_qsim_client_aenter_cleans_up_on_initialize_failure(monkeypatch):
+    """P1#2 regression: transport and session must be exited immediately if initialize() raises."""
+    events: list[str] = []
+
+    @asynccontextmanager
+    async def tracked_transport(url: str):
+        events.append("transport_enter")
+        try:
+            yield ("r", "w")
+        finally:
+            events.append("transport_exit")
+
+    class _FailInitSession:
+        async def __aenter__(self):
+            events.append("session_enter")
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            events.append("session_exit")
+            return False
+
+        async def initialize(self):
+            raise RuntimeError("handshake failed")
+
+    monkeypatch.setattr(
+        qsim, "_session_factory", lambda: (tracked_transport, lambda r, w: _FailInitSession())
+    )
+
+    async def _run():
+        with pytest.raises(RuntimeError, match="handshake failed"):
+            async with qsim.QSimClient(url="http://mock/mcp"):
+                pass
+        # Check cleanup happened inside the coroutine before event-loop shutdown/GC
+        assert events == ["transport_enter", "session_enter", "session_exit", "transport_exit"]
+
+    asyncio.run(_run())
+
 

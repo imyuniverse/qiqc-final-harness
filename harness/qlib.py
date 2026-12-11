@@ -165,6 +165,10 @@ def propagate_lindblad_rk4(
     c_ops: Sequence[np.ndarray],
     rho0: np.ndarray,
     t_grid: Sequence[float] | np.ndarray,
+    *,
+    check_physical: bool = True,
+    trace_tol: float = 1e-3,
+    eig_tol: float = 1e-3,
 ) -> np.ndarray:
     """Evolve density matrix ``rho0`` under the Lindblad master equation via 4th-order RK4.
 
@@ -173,6 +177,11 @@ def propagate_lindblad_rk4(
         c_ops: Sequence of collapse operators ``L_k`` in units of ``ns^(-1/2)``.
         rho0: Initial density matrix ``(d, d)`` or pure state vector ``(d,)``.
         t_grid: 1D strictly increasing time grid in ns.
+        check_physical: When True, raise ``FloatingPointError`` if the density matrix
+            becomes non-finite, drifts in trace beyond ``trace_tol``, or develops a
+            negative eigenvalue below ``-eig_tol`` (indicating RK4 step instability).
+        trace_tol: Maximum allowed absolute trace drift from ``Tr(rho0)``.
+        eig_tol: Maximum allowed negative eigenvalue magnitude.
 
     Returns:
         Density matrix trajectory of shape ``(len(t_grid), d, d)``.
@@ -192,6 +201,7 @@ def propagate_lindblad_rk4(
         raise ValueError(f"rho0 must be (d,) or (d, d), got {rho_init.shape}")
 
     dim = rho.shape[0]
+    tr0 = float(np.real(np.trace(rho)))
     c_arrs = [np.asarray(c, dtype=np.complex128) for c in c_ops]
     c_dags = [c.conj().T for c in c_arrs]
     half_cdagc = sum(
@@ -225,6 +235,24 @@ def propagate_lindblad_rk4(
         k4 = _rhs(t0 + dt, rho + dt * k3)
         rho = rho + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
         rho = 0.5 * (rho + rho.conj().T)
+        if not np.all(np.isfinite(rho)):
+            raise FloatingPointError(
+                f"propagate_lindblad_rk4 diverged to non-finite values at step {idx + 1} "
+                f"(t={ts[idx + 1]:.6g}, dt={dt:.6g}); refine t_grid"
+            )
+        if check_physical:
+            tr = float(np.real(np.trace(rho)))
+            if abs(tr - tr0) > trace_tol:
+                raise FloatingPointError(
+                    f"propagate_lindblad_rk4 trace drift |{tr:.6g} - {tr0:.6g}| > {trace_tol:g} "
+                    f"at step {idx + 1} (t={ts[idx + 1]:.6g}, dt={dt:.6g}); refine t_grid"
+                )
+            min_eig = float(np.min(np.linalg.eigvalsh(rho)))
+            if min_eig < -eig_tol:
+                raise FloatingPointError(
+                    f"propagate_lindblad_rk4 lost positivity (min_eig={min_eig:.6g} < -{eig_tol:g}) "
+                    f"at step {idx + 1} (t={ts[idx + 1]:.6g}, dt={dt:.6g}); refine t_grid"
+                )
         traj[idx + 1] = rho
     return traj
 
@@ -358,10 +386,10 @@ def fit_with_uncertainty(
     res = least_squares(wrapped, x0_arr, bounds=bounds, **lsq_kwargs)
     m = int(res.fun.size)
     p = int(res.x.size)
-    dof = max(1, m - p)
+    dof = m - p
     raw_resid = np.asarray(resid_fn(res.x), dtype=np.float64)
     rms = float(np.sqrt(np.mean(raw_resid**2))) if raw_resid.size else float("nan")
-    chi2_red = float((2.0 * res.cost) / dof)
+    chi2_red = float((2.0 * res.cost) / dof) if dof > 0 else float("nan")
 
     jac = np.asarray(res.jac, dtype=np.float64)
     _, svals, vt = np.linalg.svd(jac, full_matrices=False)
@@ -370,9 +398,13 @@ def fit_with_uncertainty(
     jtj_inv = (vt.T * inv_s2) @ vt
 
     use_abs = (sigma_y is not None) if absolute_sigma is None else bool(absolute_sigma)
-    scale = 1.0 if use_abs else chi2_red
-    cov = jtj_inv * scale
-    sigma = np.sqrt(np.clip(np.diag(cov), 0.0, None))
+    if m < p or (dof <= 0 and not use_abs):
+        cov = np.full((p, p), np.nan, dtype=np.float64)
+        sigma = np.full(p, np.nan, dtype=np.float64)
+    else:
+        scale = 1.0 if use_abs else chi2_red
+        cov = jtj_inv * scale
+        sigma = np.sqrt(np.clip(np.diag(cov), 0.0, None))
     return {
         "x": res.x,
         "sigma": sigma,
@@ -478,10 +510,24 @@ def fit_damped_cosine(
             best_fit = fit
 
     assert best_fit is not None
-    off, amp, freq, phi, gamma = [float(v) for v in best_fit["x"]]
+    off, amp_shifted, freq, phi, gamma = [float(v) for v in best_fit["x"]]
     # Wrap phase to (-pi, pi]
     phi = float((phi + math.pi) % (2.0 * math.pi) - math.pi)
-    s_off, s_amp, s_freq, s_phi, s_gamma = [float(v) for v in best_fit["sigma"]]
+    s_off, s_amp_shifted, s_freq, s_phi, s_gamma = [float(v) for v in best_fit["sigma"]]
+    if t_offset < 0.0:
+        # Convert internal shifted amplitude amp_shifted * exp(-gamma * (t - t_offset))
+        # back to t = 0: amp = amp_shifted * exp(gamma * t_offset) (gamma*t_offset <= 0, no overflow).
+        scale = math.exp(gamma * t_offset)
+        amp = amp_shifted * scale
+        cov_ag = best_fit["cov"][np.ix_([1, 4], [1, 4])]
+        if np.all(np.isfinite(cov_ag)):
+            grad = np.array([scale, amp * t_offset], dtype=np.float64)
+            s_amp = float(math.sqrt(max(0.0, float(grad @ cov_ag @ grad))))
+        else:
+            s_amp = float("nan")
+    else:
+        amp = amp_shifted
+        s_amp = s_amp_shifted
     t2 = float(1.0 / gamma) if gamma > 1e-12 else float("inf")
     s_t2 = float(s_gamma / (gamma * gamma)) if gamma > 1e-12 else float("inf")
     return {
@@ -621,18 +667,29 @@ def benchmark_and_map(
     if use_parallel:
         try:
             pickle.dumps(fn)
-            pickle.dumps(seq[1])
-        except Exception:
+            for item in seq[1:]:
+                pickle.dumps(item)
+        except (pickle.PicklingError, TypeError, AttributeError):
             use_parallel = False
 
     if use_parallel:
         try:
-            with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
-                rest = list(pool.map(fn, seq[1:]))
-        except Exception:
+            pool = concurrent.futures.ProcessPoolExecutor(max_workers=workers)
+        except (OSError, PermissionError):
             use_parallel = False
             workers = 1
             rest = [fn(item) for item in seq[1:]]
+        else:
+            try:
+                with pool:
+                    rest = list(pool.map(fn, seq[1:]))
+            except (
+                pickle.PicklingError,
+                concurrent.futures.process.BrokenProcessPool,
+            ):
+                use_parallel = False
+                workers = 1
+                rest = [fn(item) for item in seq[1:]]
     else:
         workers = 1
         rest = [fn(item) for item in seq[1:]]
