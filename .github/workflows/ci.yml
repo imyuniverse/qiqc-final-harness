@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**", "fix/**"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-lint:
+    name: Test & lint (${{ matrix.mcp-label }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mcp-label: mcp-1.x
+            mcp-spec: "mcp>=1.20,<2"
+          - mcp-label: mcp-2.x
+            mcp-spec: "mcp>=2.0"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy scipy pytest ruff "${{ matrix.mcp-spec }}"
+
+      - name: Lint with ruff
+        run: ruff check --select F,W harness/ tests/ scripts/
+
+      - name: Run pytest with host CODEX_HOME isolation check
+        env:
+          CODEX_HOME: /tmp/ci_fake_host_codex
+        run: python -m pytest -v
+
+  archive-and-package:
+    name: Frozen v1.0.0 archive & v2 packaging
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify frozen competition archive SHA-256
+        run: head -n 1 SHA256SUMS.txt | sha256sum -c -
+
+      - name: Verify all 9 SHA-256 entries on tag v1.0.0
+        run: |
+          mkdir -p /tmp/v1_verify
+          git archive v1.0.0 | tar -x -C /tmp/v1_verify
+          (cd /tmp/v1_verify && sha256sum -c SHA256SUMS.txt)
+          rm -rf /tmp/v1_verify
+
+      - name: Verify deterministic v2 harness packaging
+        run: |
+          python scripts/package_harness.py --out /tmp/build1.zip --sha256 /tmp/build1.sha256 --verify
+          python scripts/package_harness.py --out /tmp/build2.zip --verify
+          cmp /tmp/build1.zip /tmp/build2.zip
+          (cd "$(pwd)" && tail -n +2 /tmp/build1.sha256 | sha256sum -c -)

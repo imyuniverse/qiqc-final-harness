@@ -22,8 +22,11 @@ import time
 from typing import Any, Callable, Iterable, Sequence
 
 import numpy as np
+from scipy import sparse as sp
+from scipy.integrate import solve_ivp
 from scipy.linalg import expm
 from scipy.optimize import least_squares
+from scipy.sparse.linalg import eigsh, expm_multiply
 
 
 # ---------------------------------------------------------------------------
@@ -702,4 +705,466 @@ def benchmark_and_map(
         "total_s": total_s,
         "workers": workers,
         "parallel": use_parallel,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Sparse Hamiltonians, large-system evolution & adaptive Lindblad solver
+# ---------------------------------------------------------------------------
+
+
+def sparse_paulis() -> dict[str, sp.csc_matrix]:
+    """Return single-qubit Pauli and ladder operators as sparse ``csc_matrix``."""
+    return {name: sp.csc_matrix(mat) for name, mat in paulis().items()}
+
+
+def sparse_boson_ops(dim: int) -> tuple[sp.csc_matrix, sp.csc_matrix, sp.csc_matrix]:
+    """Return truncated bosonic ``(a, a_dag, n)`` as sparse ``csc_matrix``."""
+    if dim < 2:
+        raise ValueError(f"dim must be >= 2, got {dim}")
+    off = np.sqrt(np.arange(1, dim, dtype=np.float64))
+    a = sp.diags([off], offsets=[1], shape=(dim, dim), format="csc", dtype=np.complex128)
+    adag = a.conj().T.tocsc()
+    n = sp.diags([np.arange(dim, dtype=np.float64)], offsets=[0], shape=(dim, dim), format="csc", dtype=np.complex128)
+    return a, adag, n
+
+
+def sparse_kron_all(*ops: Any) -> sp.csc_matrix:
+    """Big-endian sparse Kronecker product of one or more operators."""
+    if not ops:
+        raise ValueError("sparse_kron_all requires at least one operator")
+    out = ops[0] if sp.issparse(ops[0]) else sp.csc_matrix(np.asarray(ops[0], dtype=np.complex128))
+    out = out.astype(np.complex128).tocsc()
+    for op in ops[1:]:
+        cur = op if sp.issparse(op) else sp.csc_matrix(np.asarray(op, dtype=np.complex128))
+        out = sp.kron(out, cur.astype(np.complex128), format="csc")
+    return out
+
+
+def sparse_embed_op(op: Any, target: int, dims: Sequence[int]) -> sp.csc_matrix:
+    """Embed local operator ``op`` on subsystem ``target`` in big-endian sparse space ``dims``."""
+    dims_list = [int(d) for d in dims]
+    if not dims_list or any(d < 1 for d in dims_list):
+        raise ValueError(f"dims must be positive integers, got {dims}")
+    if target < 0 or target >= len(dims_list):
+        raise IndexError(f"target {target} out of range for {len(dims_list)} subsystems")
+    op_sp = op if sp.issparse(op) else sp.csc_matrix(np.asarray(op, dtype=np.complex128))
+    op_sp = op_sp.astype(np.complex128).tocsc()
+    expected = (dims_list[target], dims_list[target])
+    if op_sp.shape != expected:
+        raise ValueError(f"op shape {op_sp.shape} does not match target dim {expected}")
+    factors = [
+        op_sp if idx == target else sp.eye(d, format="csc", dtype=np.complex128)
+        for idx, d in enumerate(dims_list)
+    ]
+    return sparse_kron_all(*factors)
+
+
+def ground_state_sparse(
+    h_sparse: Any,
+    k: int = 1,
+    *,
+    which: str = "SA",
+    tol: float = 1e-10,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute the ``k`` extremal eigenpairs of a Hermitian sparse matrix.
+
+    Uses ``scipy.sparse.linalg.eigsh`` for large spaces and falls back to dense
+    ``np.linalg.eigh`` when ``dim <= max(16, k + 2)`` so small systems never hit
+    Lanczos dimension limits.
+
+    Returns:
+        ``(evals, evecs)`` where ``evecs[:, j]`` is the normalized eigenvector for ``evals[j]``.
+    """
+    h_mat = h_sparse if sp.issparse(h_sparse) else sp.csc_matrix(np.asarray(h_sparse, dtype=np.complex128))
+    if h_mat.ndim != 2 or h_mat.shape[0] != h_mat.shape[1]:
+        raise ValueError(f"h_sparse must be square, got {h_mat.shape}")
+    dim = h_mat.shape[0]
+    k_int = int(k)
+    if k_int < 1 or k_int > dim:
+        raise ValueError(f"k must satisfy 1 <= k <= {dim}, got {k}")
+    if which not in ("SA", "LA"):
+        raise ValueError(f"which must be 'SA' or 'LA', got {which!r}")
+    asym = h_mat - h_mat.conj().T
+    if asym.nnz > 0 and float(np.max(np.abs(asym.data))) > 1e-8:
+        raise ValueError("h_sparse must be Hermitian")
+    h_mat = 0.5 * (h_mat + h_mat.conj().T)
+
+    if dim <= max(16, k_int + 2):
+        dense = h_mat.toarray()
+        dense = 0.5 * (dense + dense.conj().T)
+        evals, evecs = np.linalg.eigh(dense)
+        if which == "LA":
+            evals = evals[::-1][:k_int]
+            evecs = evecs[:, ::-1][:, :k_int]
+        else:
+            evals = evals[:k_int]
+            evecs = evecs[:, :k_int]
+        return np.asarray(evals, dtype=np.float64), np.asarray(evecs, dtype=np.complex128)
+
+    evals, evecs = eigsh(h_mat, k=k_int, which=which, tol=tol)
+    order = np.argsort(evals) if which == "SA" else np.argsort(evals)[::-1]
+    return np.asarray(evals[order], dtype=np.float64), np.asarray(evecs[:, order], dtype=np.complex128)
+
+
+def propagate_sparse_pwc(
+    h_list: Iterable[Any],
+    dt: float,
+    psi0: np.ndarray,
+) -> np.ndarray:
+    """Evolve state vector ``psi0`` under piecewise-constant sparse Hamiltonians via ``expm_multiply``.
+
+    Each slice applies ``exp(-i 2*pi * H_k * dt)`` directly to the state without forming
+    a dense ``(d, d)`` propagator, scaling cleanly to 10-14+ qubits.
+    """
+    state = np.asarray(psi0, dtype=np.complex128).copy()
+    if state.ndim not in (1, 2):
+        raise ValueError(f"psi0 must be 1D (d,) or 2D (d, m), got {state.shape}")
+    prefactor = -1.0j * 2.0 * np.pi * float(dt)
+    for h_slice in h_list:
+        h_sp = h_slice if sp.issparse(h_slice) else sp.csc_matrix(np.asarray(h_slice, dtype=np.complex128))
+        if h_sp.shape != (state.shape[0], state.shape[0]):
+            raise ValueError(f"Hamiltonian slice shape {h_sp.shape} does not match state dim {state.shape[0]}")
+        state = expm_multiply(prefactor * h_sp, state)
+    return np.asarray(state, dtype=np.complex128)
+
+
+def propagate_lindblad_adaptive(
+    h_func: np.ndarray | Callable[[float], np.ndarray],
+    c_ops: Sequence[np.ndarray],
+    rho0: np.ndarray,
+    t_grid: Sequence[float] | np.ndarray,
+    *,
+    method: str = "RK45",
+    rtol: float = 1e-7,
+    atol: float = 1e-9,
+    max_step: float = np.inf,
+    check_physical: bool = True,
+    trace_tol: float = 1e-3,
+    eig_tol: float = 1e-3,
+) -> np.ndarray:
+    """Adaptive-step Lindblad master equation solver wrapping ``scipy.integrate.solve_ivp``.
+
+    Use ``method='BDF'`` or ``'Radau'`` for stiff dissipative systems where fixed-step RK4
+    would diverge or require impractically tiny time steps.
+    """
+    ts = np.asarray(t_grid, dtype=np.float64)
+    if ts.ndim != 1 or ts.size == 0:
+        raise ValueError("t_grid must be a non-empty 1D array")
+    if ts.size > 1 and np.any(np.diff(ts) <= 0):
+        raise ValueError("t_grid must be strictly increasing")
+
+    rho_init = np.asarray(rho0, dtype=np.complex128)
+    if rho_init.ndim == 1:
+        rho = np.outer(rho_init, rho_init.conj())
+    elif rho_init.ndim == 2 and rho_init.shape[0] == rho_init.shape[1]:
+        rho = rho_init.copy()
+    else:
+        raise ValueError(f"rho0 must be (d,) or (d, d), got {rho_init.shape}")
+
+    dim = rho.shape[0]
+    if ts.size == 1:
+        return rho.reshape((1, dim, dim))
+
+    tr0 = float(np.real(np.trace(rho)))
+    c_arrs = [np.asarray(c, dtype=np.complex128) for c in c_ops]
+    c_dags = [c.conj().T for c in c_arrs]
+    half_cdagc = sum(
+        (0.5 * (cd @ c) for c, cd in zip(c_arrs, c_dags)),
+        np.zeros((dim, dim), dtype=np.complex128),
+    )
+
+    if callable(h_func):
+        get_h = lambda t: np.asarray(h_func(float(t)), dtype=np.complex128)
+    else:
+        h_const = np.asarray(h_func, dtype=np.complex128)
+        get_h = lambda _t: h_const
+
+    def _ode_rhs(t_val: float, y_flat: np.ndarray) -> np.ndarray:
+        r_mat = y_flat.reshape((dim, dim))
+        h_mat = get_h(t_val)
+        dr = -1.0j * 2.0 * np.pi * (h_mat @ r_mat - r_mat @ h_mat)
+        if c_arrs:
+            dr = dr - (half_cdagc @ r_mat + r_mat @ half_cdagc)
+            for c_op, c_dag in zip(c_arrs, c_dags):
+                dr = dr + (c_op @ r_mat @ c_dag)
+        return dr.ravel()
+
+    sol = solve_ivp(
+        _ode_rhs,
+        (float(ts[0]), float(ts[-1])),
+        rho.ravel(),
+        method=method,
+        t_eval=ts,
+        rtol=rtol,
+        atol=atol,
+        max_step=max_step,
+    )
+    if not sol.success or sol.y.shape[1] != ts.size:
+        raise FloatingPointError(f"propagate_lindblad_adaptive ({method}) failed: {sol.message}")
+
+    traj = sol.y.T.reshape((ts.size, dim, dim))
+    traj = 0.5 * (traj + np.swapaxes(traj.conj(), -1, -2))
+    if not np.all(np.isfinite(traj)):
+        raise FloatingPointError(f"propagate_lindblad_adaptive ({method}) produced non-finite values")
+    if check_physical:
+        for idx in range(ts.size):
+            r_cur = traj[idx]
+            tr = float(np.real(np.trace(r_cur)))
+            if abs(tr - tr0) > trace_tol:
+                raise FloatingPointError(
+                    f"propagate_lindblad_adaptive trace drift |{tr:.6g} - {tr0:.6g}| > {trace_tol:g} at t={ts[idx]:.6g}"
+                )
+            min_eig = float(np.min(np.linalg.eigvalsh(r_cur)))
+            if min_eig < -eig_tol:
+                raise FloatingPointError(
+                    f"propagate_lindblad_adaptive lost positivity (min_eig={min_eig:.6g} < -{eig_tol:g}) at t={ts[idx]:.6g}"
+                )
+    return traj
+
+
+# ---------------------------------------------------------------------------
+# Quantum channels, Choi matrices, Pauli transfer matrix & QPT
+# ---------------------------------------------------------------------------
+
+
+def kraus_to_choi(kraus_ops: Sequence[np.ndarray]) -> np.ndarray:
+    """Convert Kraus operators ``{K_k}`` to the unnormalized Choi matrix ``Lambda``.
+
+    Convention (``H_in (x) H_out``):
+        ``Lambda = sum_{i,j} |i><j|_in (x) E(|i><j|)_out = sum_k |K_k>><<K_k|``
+        where ``|K_k>> = K_k.T.reshape(-1)`` (column-stacking).
+        Trace preservation corresponds to ``Tr_out(Lambda) = I_in`` and ``Tr(Lambda) = d_in``.
+    """
+    ops = [np.asarray(k, dtype=np.complex128) for k in kraus_ops]
+    if not ops:
+        raise ValueError("kraus_ops must be non-empty")
+    shape = ops[0].shape
+    if len(shape) != 2 or any(k.shape != shape for k in ops):
+        raise ValueError("All Kraus operators must be 2D matrices of identical shape")
+    d_out, d_in = shape
+    choi = np.zeros((d_in * d_out, d_in * d_out), dtype=np.complex128)
+    for k_op in ops:
+        vec = k_op.T.reshape(-1)
+        choi += np.outer(vec, vec.conj())
+    return choi
+
+
+def apply_choi(
+    choi: np.ndarray,
+    rho: np.ndarray,
+    *,
+    d_in: int | None = None,
+    d_out: int | None = None,
+) -> np.ndarray:
+    """Apply Choi matrix ``choi`` (convention ``H_in (x) H_out``) to input density matrix ``rho``."""
+    rho_arr = np.asarray(rho, dtype=np.complex128)
+    if rho_arr.ndim == 1:
+        rho_arr = np.outer(rho_arr, rho_arr.conj())
+    if rho_arr.ndim != 2 or rho_arr.shape[0] != rho_arr.shape[1]:
+        raise ValueError(f"rho must be square or 1D state vector, got {rho_arr.shape}")
+    choi_arr = np.asarray(choi, dtype=np.complex128)
+    if choi_arr.ndim != 2 or choi_arr.shape[0] != choi_arr.shape[1]:
+        raise ValueError(f"choi must be square, got {choi_arr.shape}")
+    in_dim = rho_arr.shape[0] if d_in is None else int(d_in)
+    if in_dim != rho_arr.shape[0]:
+        raise ValueError(f"rho dim {rho_arr.shape[0]} does not match d_in={in_dim}")
+    if choi_arr.shape[0] % in_dim != 0:
+        raise ValueError(f"choi dim {choi_arr.shape[0]} not divisible by d_in={in_dim}")
+    out_dim = choi_arr.shape[0] // in_dim if d_out is None else int(d_out)
+    if in_dim * out_dim != choi_arr.shape[0]:
+        raise ValueError(f"choi shape {choi_arr.shape} incompatible with d_in={in_dim}, d_out={out_dim}")
+    choi_4d = choi_arr.reshape((in_dim, out_dim, in_dim, out_dim))
+    return np.einsum("ij,iajb->ab", rho_arr, choi_4d)
+
+
+def _n_qubit_pauli_basis(n_qubits: int) -> list[np.ndarray]:
+    p = paulis()
+    single = [p["I"], p["X"], p["Y"], p["Z"]]
+    basis = single
+    for _ in range(n_qubits - 1):
+        basis = [np.kron(a, b) for a in basis for b in single]
+    return basis
+
+
+def choi_to_ptm(choi: np.ndarray) -> np.ndarray:
+    """Convert an ``n``-qubit Choi matrix (dim ``4^n x 4^n``) to the real Pauli Transfer Matrix.
+
+    ``R_{ij} = (1 / d) * Tr(P_i E(P_j))`` with ``P_0 = I^{x n}``.
+    """
+    choi_arr = np.asarray(choi, dtype=np.complex128)
+    if choi_arr.ndim != 2 or choi_arr.shape[0] != choi_arr.shape[1]:
+        raise ValueError(f"choi must be square, got {choi_arr.shape}")
+    dim_sq = choi_arr.shape[0]
+    dim = int(round(math.sqrt(dim_sq)))
+    if dim * dim != dim_sq or (dim & (dim - 1)) != 0 or dim < 2:
+        raise ValueError(f"choi_to_ptm requires n-qubit dimension 4^n, got {choi_arr.shape}")
+    n_qubits = int(round(math.log2(dim)))
+    basis = _n_qubit_pauli_basis(n_qubits)
+    m = len(basis)
+    choi_4d = choi_arr.reshape((dim, dim, dim, dim))
+    ptm = np.empty((m, m), dtype=np.float64)
+    for j, pj in enumerate(basis):
+        epj = np.einsum("ab,acbd->cd", pj, choi_4d)
+        for i, pi_mat in enumerate(basis):
+            ptm[i, j] = float(np.real(np.trace(pi_mat @ epj))) / dim
+    return ptm
+
+
+def process_fidelity_choi(
+    choi: np.ndarray,
+    target: np.ndarray,
+) -> tuple[float, float]:
+    """Return ``(entanglement_fidelity, avg_gate_fidelity)`` for a ``(d^2, d^2)`` Choi matrix.
+
+    Args:
+        choi: Channel Choi matrix of shape ``(d^2, d^2)`` in ``H_in (x) H_out`` convention.
+        target: Either a target unitary ``U`` of shape ``(d, d)`` or a target Choi matrix
+            of shape ``(d^2, d^2)``.
+    """
+    choi_arr = np.asarray(choi, dtype=np.complex128)
+    tgt_arr = np.asarray(target, dtype=np.complex128)
+    if choi_arr.ndim != 2 or choi_arr.shape[0] != choi_arr.shape[1]:
+        raise ValueError(f"choi must be square, got {choi_arr.shape}")
+    dim_sq = choi_arr.shape[0]
+    dim = int(round(math.sqrt(dim_sq)))
+    if dim * dim != dim_sq:
+        raise ValueError(f"choi dimension must be a perfect square d^2, got {dim_sq}")
+
+    if tgt_arr.shape == (dim, dim):
+        vec_u = tgt_arr.T.reshape(-1)
+        f_ent = float(np.real(np.vdot(vec_u, choi_arr @ vec_u))) / (dim * dim)
+    elif tgt_arr.shape == (dim_sq, dim_sq):
+        f_ent = state_fidelity(choi_arr / dim, tgt_arr / dim)
+    else:
+        raise ValueError(
+            f"target must have shape ({dim}, {dim}) or ({dim_sq}, {dim_sq}), got {tgt_arr.shape}"
+        )
+    f_ent = float(np.clip(f_ent, 0.0, 1.0))
+    tr_norm = float(np.real(np.trace(choi_arr))) / dim
+    f_avg = float(np.clip((dim * f_ent + tr_norm) / (dim + 1), 0.0, 1.0))
+    return f_ent, f_avg
+
+
+def project_choi_cptp(
+    choi: np.ndarray,
+    *,
+    d_in: int | None = None,
+    max_iter: int = 200,
+    tol: float = 1e-10,
+) -> np.ndarray:
+    """Project a Hermitian matrix onto the nearest CPTP Choi matrix via Dykstra's algorithm."""
+    x = np.asarray(choi, dtype=np.complex128)
+    if x.ndim != 2 or x.shape[0] != x.shape[1]:
+        raise ValueError(f"choi must be square, got {x.shape}")
+    x = 0.5 * (x + x.conj().T)
+    n = x.shape[0]
+    if d_in is None:
+        in_dim = int(round(math.sqrt(n)))
+        if in_dim * in_dim != n:
+            raise ValueError(f"Specify d_in explicitly for non-square channel dim {n}")
+    else:
+        in_dim = int(d_in)
+    if n % in_dim != 0:
+        raise ValueError(f"choi dim {n} not divisible by d_in={in_dim}")
+    out_dim = n // in_dim
+    eye_in = np.eye(in_dim, dtype=np.complex128)
+    eye_out = np.eye(out_dim, dtype=np.complex128)
+
+    def _proj_cp(mat: np.ndarray) -> np.ndarray:
+        h = 0.5 * (mat + mat.conj().T)
+        evals, evecs = np.linalg.eigh(h)
+        evals = np.clip(evals, 0.0, None)
+        return (evecs * evals) @ evecs.conj().T
+
+    def _proj_tp(mat: np.ndarray) -> np.ndarray:
+        tr_out = np.einsum("iaja->ij", mat.reshape((in_dim, out_dim, in_dim, out_dim)))
+        return mat + np.kron(eye_in - tr_out, eye_out) / out_dim
+
+    p_inc = np.zeros_like(x)
+    q_inc = np.zeros_like(x)
+    for _ in range(int(max_iter)):
+        x_prev = x
+        y = _proj_cp(x + p_inc)
+        p_inc = x + p_inc - y
+        x = _proj_tp(y + q_inc)
+        q_inc = y + q_inc - x
+        scale = max(1.0, float(np.linalg.norm(x)))
+        if max(float(np.linalg.norm(x - x_prev)), float(np.linalg.norm(x - y))) <= tol * scale:
+            break
+    # Final CP pass ensures strict PSD up to machine precision while keeping TP within tol.
+    x = _proj_cp(x)
+    tr_out = np.einsum("iaja->ij", x.reshape((in_dim, out_dim, in_dim, out_dim)))
+    if np.linalg.norm(tr_out - eye_in) > 1e-6:
+        x = _proj_tp(x)
+        x = 0.5 * (x + x.conj().T)
+    return x
+
+
+def reconstruct_choi_qpt(
+    rho_in_list: Sequence[np.ndarray],
+    rho_out_list: Sequence[np.ndarray],
+    *,
+    project_cptp: bool = True,
+) -> dict[str, Any]:
+    """Linear-inversion Quantum Process Tomography with optional Dykstra CPTP projection.
+
+    Args:
+        rho_in_list: Sequence of ``M >= d_in^2`` input density matrices (or pure state vectors).
+        rho_out_list: Corresponding measured output density matrices.
+        project_cptp: When True, project the least-squares Choi estimate onto CPTP.
+
+    Returns:
+        Dict with ``choi``, ``choi_raw``, ``residual_rms``, ``cond_input``, ``cp_min_eig``, ``tp_err``.
+    """
+    if len(rho_in_list) != len(rho_out_list) or len(rho_in_list) == 0:
+        raise ValueError("rho_in_list and rho_out_list must have equal non-zero length")
+
+    ins = []
+    outs = []
+    for r_in, r_out in zip(rho_in_list, rho_out_list):
+        ri = np.asarray(r_in, dtype=np.complex128)
+        if ri.ndim == 1:
+            ri = np.outer(ri, ri.conj())
+        ro = np.asarray(r_out, dtype=np.complex128)
+        if ro.ndim == 1:
+            ro = np.outer(ro, ro.conj())
+        ins.append(ri)
+        outs.append(ro)
+
+    d_in = ins[0].shape[0]
+    d_out = outs[0].shape[0]
+    if any(r.shape != (d_in, d_in) for r in ins) or any(r.shape != (d_out, d_out) for r in outs):
+        raise ValueError("Inconsistent matrix dimensions across QPT input/output sets")
+    if len(ins) < d_in * d_in:
+        raise ValueError(f"QPT requires at least d_in^2={d_in * d_in} input states, got {len(ins)}")
+
+    design = np.stack([r.reshape(-1) for r in ins], axis=0)
+    targets = np.stack([r.reshape(-1) for r in outs], axis=0)
+    svals = np.linalg.svd(design, compute_uv=False)
+    cond = float(svals[0] / svals[-1]) if svals.size and svals[-1] > 0 else float("inf")
+    if not math.isfinite(cond) or cond > 1e12:
+        raise ValueError(f"QPT input probe set is rank-deficient / ill-conditioned (cond={cond:.2e})")
+
+    sol, *_ = np.linalg.lstsq(design, targets, rcond=None)
+    choi_raw = (
+        sol.reshape((d_in, d_in, d_out, d_out))
+        .transpose((0, 2, 1, 3))
+        .reshape((d_in * d_out, d_in * d_out))
+    )
+    choi_raw = 0.5 * (choi_raw + choi_raw.conj().T)
+    choi = project_choi_cptp(choi_raw, d_in=d_in) if project_cptp else choi_raw
+
+    resids = [apply_choi(choi, ri, d_in=d_in, d_out=d_out) - ro for ri, ro in zip(ins, outs)]
+    rms = float(np.sqrt(np.mean([np.mean(np.abs(d) ** 2) for d in resids])))
+    min_eig = float(np.min(np.linalg.eigvalsh(0.5 * (choi + choi.conj().T))))
+    tr_out = np.einsum("iaja->ij", choi.reshape((d_in, d_out, d_in, d_out)))
+    tp_err = float(np.linalg.norm(tr_out - np.eye(d_in)))
+    return {
+        "choi": choi,
+        "choi_raw": choi_raw,
+        "residual_rms": rms,
+        "cond_input": cond,
+        "cp_min_eig": min_eig,
+        "tp_err": tp_err,
     }

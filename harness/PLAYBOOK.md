@@ -56,14 +56,28 @@ alias-free up to 80 MHz / `J ≤ 28 MHz`), initializes baseline/amplitude/phase 
 a separable linear frequency scan, and measures the resonant `|11>-|02>` rate
 directly, `J = f / (2√2)`, matching the avoided-crossing gap `2√2 J`.
 
-## Stage 4 — pulse design
+## Stage 4 — pulse design and adaptive recovery
 
 Mirrored (net-zero by construction) fast-adiabatic trajectory: a raised-cosine
 ramp to a hold at `ω_cross + δ_hold`, then the same half with the flux sign
-flipped, 2 ns ramp / 22 ns hold per half, 52 ns total. The programmed DAC array
-is the exact rational inverse of the recovered settling (same recursion with
-numerator and denominator swapped), quantised on the 16-bit / 0.4 ns AWG and
+flipped, nominally 2 ns ramp / 22 ns hold per half (52 ns total). The programmed
+DAC array is the exact rational inverse of the recovered settling (same recursion
+with numerator and denominator swapped), quantised on the 16-bit / 0.4 ns AWG and
 checked for ±0.70 Φ₀ DAC saturation, realized waveform residual, and net-zero area.
+In `all` mode, `tune_and_verify_with_recovery` first tries the nominal
+`(2, 22)` profile (no extra cost on the normal path). Only if the DAC pre-flight
+(`profile_dac_feasible`) rejects it, or tune/verify raises (saturation, residual,
+or `|11>` leakage above the acceptance gate), it designs recovery profiles once
+via `_design_recovery_profiles`: for each ramp in `(4, 6, 8, 12)` ns it scans the
+hold, locates the odd-π conditional-phase root with the fast two-level
+`|11>`/`|02>` model `_predict_two_level_cz` (measured `J`, `α₂`), and ranks
+DAC-feasible candidates by predicted leakage at that root — avoiding the
+constructive Landau–Zener–Stückelberg interference peaks that make fixed
+fallbacks unreliable. The static list `(4, 18) → (6, 22) → (8, 28) → (12, 36)`
+is appended as a last resort. Production acceptance gates are unchanged; every
+attempt is logged in `verify.json["recovery_attempts"]`, and the selected
+`(t_ramp_ns, t_hold_ns)` is persisted in `tune.json` and bound into the
+`verify.json` SHA-256 fingerprint (legacy `tune.json` defaults to `(2, 22)`).
 
 ## Stage 5 — conditional-phase loop (`tune`)
 

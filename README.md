@@ -25,15 +25,17 @@ enforces the wall-clock budget. `harness/qsim.py` gives the agent a small client
 for the task's MCP service (`list`, `schema`, `call`, `run-job`, `batch`, plus
 persistent `QSimClient`, automatic stdout spillover guard, `/qsim_logs` artifact
 resolution, and live stderr budget status). `harness/qlib.py` provides a pure
-`numpy`/`scipy` quantum physics and numerical fitting toolkit (operators, PWC &
-Lindblad propagators, subspace fidelity, 4-projection Ramsey uncertainty,
+`numpy`/`scipy` quantum physics and numerical fitting toolkit (dense & sparse
+operators/ground states, PWC/sparse PWC & fixed/adaptive Lindblad propagators,
+Choi/PTM/QPT channels, subspace fidelity, 4-projection Ramsey uncertainty,
 separable damped-cosine fitting, bootstrap CIs, and benchmarked parallel map).
 
 **Solver layer** — task-specific physics. Only one task has a dedicated
 solver: `harness/cz_agent.py`, a measured-in-situ chain for the
 tunable-coupler net-zero CZ task (cryoscope fit of the flux-line settling,
 |11>-|02> chevron for the coupling, mirrored net-zero trajectory with
-rational-inverse predistortion, shot-measured conditional-phase loop to pi,
+rational-inverse predistortion, adaptive multi-profile pulse recovery on DAC
+saturation or leakage failure, shot-measured conditional-phase loop to pi,
 verification, submission). `harness/PLAYBOOK.md` documents the physics.
 
 Everything else runs on the general agent. That split is why failures are
@@ -43,22 +45,24 @@ answer.
 ## Layout
 
 ```
-adapter/run.sh        entrypoint (executes harness/runtime.py)
-harness.json          runtime selector (deepseek)
-harness/runtime.py    prompt assembly, live budget injection, CLI launch, submission guards
-harness/qsim.py       MCP client: list / schema / call / run-job / batch + QSimClient
-harness/qlib.py       reusable numpy/scipy quantum physics, fitting, and budget primitives
-harness/cz_agent.py   net-zero CZ solver (only task with a dedicated solver)
-harness/terminal.py   terminal-event validation for the native CLI
-harness/PLAYBOOK.md   physics and acceptance checks of the CZ solver
-tests/                local mock and physics verification test suite (pytest)
-artifacts/            the frozen archive that was evaluated (19,831 bytes)
-SUBMISSION.md         checksum and inventory of that archive
-SHA256SUMS.txt        machine-checkable checksums of the archive and tree
-BUILD.md              requirements, entrypoint, environment contract
-CHANGES.md            differences from the upstream starter harness
-NOTICE                licensing: AGPL-3.0-only plus upstream MIT retention
-LICENSE               AGPL-3.0 full text
+adapter/run.sh                entrypoint (executes harness/runtime.py)
+harness.json                  runtime selector (deepseek)
+harness/runtime.py            prompt assembly, live budget injection, CLI launch, submission guards
+harness/qsim.py               MCP client: list / schema / call / run-job / batch + QSimClient
+harness/qlib.py               reusable numpy/scipy dense/sparse dynamics, Lindblad, QPT, fitting & budget
+harness/cz_agent.py           net-zero CZ solver with adaptive multi-profile pulse recovery
+harness/terminal.py           terminal-event validation for the native CLI
+harness/PLAYBOOK.md           physics and acceptance checks of the CZ solver
+scripts/package_harness.py    deterministic v2 archive builder & verifier (protects frozen v1.0.0)
+.github/workflows/ci.yml      CI matrix (MCP 1.x/2.x, ruff, pytest, v1.0.0 archive integrity)
+tests/                        local mock, physics, and packaging test suite (pytest)
+artifacts/                    the frozen archive that was evaluated (19,831 bytes)
+SUBMISSION.md                 checksum and inventory of that archive
+SHA256SUMS.txt                machine-checkable checksums of the archive and tree
+BUILD.md                      requirements, entrypoint, environment contract, packaging
+CHANGES.md                    differences from the upstream starter harness
+NOTICE                        licensing: AGPL-3.0-only plus upstream MIT retention
+LICENSE                       AGPL-3.0 full text
 ```
 
 ## Running

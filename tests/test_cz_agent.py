@@ -579,3 +579,85 @@ def test_short_budget_600s_end_to_end_all_pulses_through_flux_line(monkeypatch, 
     assert verify_saved["leakage_per_input"]["11"] < 5e-3
     assert stage_c["predistortion_residual_raw"] < 2e-4
     assert list((log_dir / "jobs").glob("*.json"))
+
+
+def test_adaptive_pulse_recovery_handles_dac_saturation_and_high_leakage(monkeypatch, tmp_path):
+    """Severe settling (DAC saturation on default 2 ns ramp) and high-leakage 52 ns pulses
+    must automatically recover via smoother/longer net-zero pulse profiles and pass submit."""
+    # 1) Severe settling where default (2.0, 22.0) clips DAC in pre-flight (peak > 0.70),
+    #    while smoother fallback profile passes with 0 clipping and submits cleanly.
+    severe_device = SyntheticCZDevice(
+        amps=(0.50, 0.42),
+        taus_ns=(1.8, 15.0),
+        j_mhz=10.5,
+        seed=2026,
+        artifact_dir=tmp_path / "logs_severe",
+    )
+    monkeypatch.setenv("QIQC_LOG_DIR", str(tmp_path / "logs_severe"))
+    _bind_device(monkeypatch, tmp_path / "run_severe", severe_device, budget_s=600.0)
+    cz_agent.STATE_DATA.clear()
+    cz_agent.STATE_DATA.update(
+        {
+            "coupler_idle_flux": severe_device.idle_null,
+            "idle_zz_khz_stage_a": 0.2,
+            "amplitudes": list(severe_device.amps),
+            "taus_ns": list(severe_device.taus_ns),
+            "alpha_2_mhz": severe_device.alpha_2_mhz,
+            "crossing_flux": cz_agent.freq_to_flux(cz_agent.OMEGA_2 + severe_device.alpha_2_mhz * 1e-3),
+            "j_chevron_mhz": severe_device.j_mhz,
+            "j_mhz": severe_device.j_mhz,
+        }
+    )
+
+    tune_out, verify_out = cz_agent.tune_and_verify_with_recovery()
+    assert tune_out["t_ramp_ns"] > cz_agent.T_RAMP
+    assert verify_out["dac_clipped_samples"] == 0
+    assert verify_out["net_zero_satisfied"] is True
+    assert verify_out["cz_verified"] is True
+    assert verify_out["recovery_attempts"][0]["status"] == "skipped"
+    assert verify_out["recovery_attempts"][-1]["status"] == "verified"
+    cz_agent.stage_submit()
+    assert len(severe_device.submitted) == 1
+    assert severe_device.submitted[0]["answer"]["stage_b"]["net_zero_satisfied"] is True
+
+    # Tampering t_ramp_ns in STATE_DATA/tune after verify must invalidate fingerprint in submit
+    cz_agent.STATE_DATA["t_ramp_ns"] = 2.0
+    with pytest.raises(RuntimeError, match="re-run verify before submit"):
+        cz_agent.stage_submit()
+
+    # 2) High-leakage failure on 52 ns pulses triggers automatic recovery to smoother 68 ns profile
+    monkeypatch.undo()
+    leak_device = SyntheticCZDevice(j_mhz=10.5, seed=2027, artifact_dir=tmp_path / "logs_leak")
+    monkeypatch.setenv("QIQC_LOG_DIR", str(tmp_path / "logs_leak"))
+    _bind_device(monkeypatch, tmp_path / "run_leak", leak_device, budget_s=600.0)
+    cz_agent.STATE_DATA.clear()
+    cz_agent.STATE_DATA.update(
+        {
+            "coupler_idle_flux": leak_device.idle_null,
+            "idle_zz_khz_stage_a": 0.2,
+            "amplitudes": list(leak_device.amps),
+            "taus_ns": list(leak_device.taus_ns),
+            "alpha_2_mhz": leak_device.alpha_2_mhz,
+            "crossing_flux": cz_agent.freq_to_flux(cz_agent.OMEGA_2 + leak_device.alpha_2_mhz * 1e-3),
+            "j_chevron_mhz": leak_device.j_mhz,
+            "j_mhz": leak_device.j_mhz,
+        }
+    )
+    orig_pulse = cz_agent.pulse
+
+    def leaky_short_pulse(coupler_flux, programmed, prep=None, post=None, idle_ns=0.0, shots=4096, measure=(1, 2)):
+        # Simulate severe non-adiabatic |11> leakage on 52 ns pulses (130 samples) only
+        if len(programmed) <= 130 and not post and measure == (1, 2) and prep and len(prep) == 2:
+            return {"02": 0.25, "11": 0.75}
+        return orig_pulse(coupler_flux, programmed, prep, post, idle_ns=idle_ns, shots=shots, measure=measure)
+
+    monkeypatch.setattr(cz_agent, "pulse", leaky_short_pulse)
+    tune2, verify2 = cz_agent.tune_and_verify_with_recovery()
+    assert tune2["t_ramp_ns"] > cz_agent.T_RAMP
+    assert verify2["gate_time_ns"] > 52.0
+    assert verify2["leakage_per_input"]["11"] < 5e-3
+    assert verify2["cz_verified"] is True
+    assert any(a["status"] == "failed" and "leakage" in a["reason"] for a in verify2["recovery_attempts"])
+    cz_agent.stage_submit()
+    assert len(leak_device.submitted) == 1
+

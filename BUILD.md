@@ -59,3 +59,21 @@ sh adapter/run.sh
 ```
 
 Expected: exit code 0 and `/tmp/answer.txt` written.
+
+## Packaging a new release archive
+
+To build a deterministic runtime archive (containing the 9 runtime files
+under `adapter/`, `harness.json`, and `harness/`) without touching the
+frozen `v1.0.0` competition archive:
+
+```sh
+python3 scripts/package_harness.py \
+  --out dist/qiqc-harness-v2.zip \
+  --sha256 dist/SHA256SUMS.txt \
+  --verify
+```
+
+The script normalizes ZIP timestamps/permissions for bit-for-bit
+reproducibility and refuses to overwrite `artifacts/qiqc-final-deepseek.zip`
+or `SHA256SUMS.txt`.
+

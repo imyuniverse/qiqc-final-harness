@@ -33,6 +33,15 @@ import numpy as np
 DT = 0.4
 T_RAMP = 2.0
 T_HOLD = 22.0
+# Candidate (t_ramp_ns, t_hold_ns) net-zero profiles ordered from nominal (52 ns)
+# toward smoother/longer adiabatic waveforms for severe settling or strong J recovery.
+PULSE_PROFILES: tuple[tuple[float, float], ...] = (
+    (T_RAMP, T_HOLD),
+    (4.0, 18.0),
+    (6.0, 22.0),
+    (8.0, 28.0),
+    (12.0, 36.0),
+)
 OMEGA_MAX = 4.5          # public sweet-spot frequency of q1
 OMEGA_2 = 4.0            # public q2 frequency
 GATE_FLUX = 0.36         # declared coupler gate bias (|J_eff| ~ 10 MHz)
@@ -267,19 +276,34 @@ def freq_to_flux(omega: float) -> float:
     return math.acos(c) / math.pi
 
 
-def intended_netzero(delta_hold: float) -> np.ndarray:
+def _active_profile(
+    t_ramp: float | None = None, t_hold: float | None = None
+) -> tuple[float, float]:
+    r = float(STATE_DATA.get("t_ramp_ns", T_RAMP) if t_ramp is None else t_ramp)
+    h = float(STATE_DATA.get("t_hold_ns", T_HOLD) if t_hold is None else t_hold)
+    if r <= 0 or h <= 0:
+        raise ValueError(f"pulse timings must be positive, got t_ramp={r}, t_hold={h}")
+    return r, h
+
+
+def intended_netzero(
+    delta_hold: float,
+    t_ramp: float | None = None,
+    t_hold: float | None = None,
+) -> np.ndarray:
     """Mirrored frequency-shaped ramp: net-zero by construction."""
+    tr, th = _active_profile(t_ramp, t_hold)
     cross = OMEGA_2 + float(STATE_DATA["alpha_2_mhz"]) * 1e-3
     hold = cross + delta_hold
-    n_half = int(round((2 * T_RAMP + T_HOLD) / DT))
-    total = 2 * T_RAMP + T_HOLD
+    n_half = int(round((2 * tr + th) / DT))
+    total = 2 * tr + th
     half = np.zeros(n_half)
     for i in range(n_half):
         t = (i + 0.5) * DT
-        if t < T_RAMP:
-            e = 0.5 * (1 - math.cos(math.pi * t / T_RAMP))
-        elif t > total - T_RAMP:
-            e = 0.5 * (1 - math.cos(math.pi * (total - t) / T_RAMP))
+        if t < tr:
+            e = 0.5 * (1 - math.cos(math.pi * t / tr))
+        elif t > total - tr:
+            e = 0.5 * (1 - math.cos(math.pi * (total - t) / tr))
         else:
             e = 1.0
         omega = OMEGA_MAX + (hold - OMEGA_MAX) * e
@@ -374,13 +398,20 @@ def waveform_diagnostics(
 
 
 def _waveform_fingerprint(
-    delta_hold: float, intended: np.ndarray, programmed: np.ndarray
+    delta_hold: float,
+    intended: np.ndarray,
+    programmed: np.ndarray,
+    t_ramp: float | None = None,
+    t_hold: float | None = None,
 ) -> str:
     """Digest binding verification metrics to device/bias/calibration/DAC configuration."""
+    tr, th = _active_profile(t_ramp, t_hold)
     payload = {
         "schema_version": SCHEMA_VERSION,
         "device": DEVICE,
         "dt": round(float(DT), 10),
+        "t_ramp_ns": round(tr, 10),
+        "t_hold_ns": round(th, 10),
         "gate_flux": round(float(GATE_FLUX), 10),
         "dac_bits": int(DAC_BITS),
         "dac_full_scale": round(float(DAC_FULL_SCALE), 10),
@@ -910,8 +941,12 @@ def stage_rabi(crossing: float, durations=None) -> dict:
 # ------------------------------------------------------------ stage: net-zero CZ
 
 
-def build(delta_hold: float):
-    intended = intended_netzero(delta_hold)
+def build(
+    delta_hold: float,
+    t_ramp: float | None = None,
+    t_hold: float | None = None,
+):
+    intended = intended_netzero(delta_hold, t_ramp=t_ramp, t_hold=t_hold)
     line = (STATE_DATA["amplitudes"], STATE_DATA["taus_ns"])
     raw_programmed = predistort(intended, line)
     programmed = quantize_dac(raw_programmed)
@@ -924,27 +959,56 @@ def phi2q(programmed) -> float:
     return float(wrap(f1 - f0))
 
 
-def measure_at(dh: float, previous: float | None = None) -> tuple[float, float]:
+def measure_at(
+    dh: float,
+    previous: float | None = None,
+    t_ramp: float | None = None,
+    t_hold: float | None = None,
+) -> tuple[float, float]:
     """Measured conditional phase at one hold detuning, unwrapped near `previous`."""
-    _, programmed = build(dh)
+    _, programmed = build(dh, t_ramp=t_ramp, t_hold=t_hold)
     raw = phi2q(programmed)
     unwrapped = raw if previous is None else previous + wrap(raw - previous)
     return raw, float(unwrapped)
 
 
-def _tune_window() -> tuple[float, float]:
+def _tune_window(
+    t_ramp: float | None = None, t_hold: float | None = None
+) -> tuple[float, float]:
     """Compute hold-detuning window centered on the adiabatic 1*pi CZ operating point."""
+    _tr, th = _active_profile(t_ramp, t_hold)
     j_mhz = STATE_DATA.get("j_mhz", STATE_DATA.get("j_chevron_mhz"))
     if j_mhz is None:
         return DH_MIN, DH_MAX
     j_ghz = float(j_mhz) * 1e-3
-    s = 1.0 / (2.0 * T_HOLD)
+    s = 1.0 / (2.0 * th)
     dh_est = max(0.0, (8.0 * j_ghz * j_ghz - s * s) / (2.0 * s))
     dh_lo = max(DH_MIN, round(dh_est - 0.025, 4))
     dh_hi = max(DH_MAX, round(dh_est + 0.035, 4))
+    if "alpha_2_mhz" in STATE_DATA:
+        cross = OMEGA_2 + float(STATE_DATA["alpha_2_mhz"]) * 1e-3
+        max_phys = max(DH_MAX, round((OMEGA_MAX - cross) - 0.05, 4))
+        dh_hi = min(dh_hi, max_phys)
     if dh_lo >= dh_hi - 0.01:
         dh_lo = DH_MIN
     return dh_lo, dh_hi
+
+
+def profile_dac_feasible(
+    t_ramp: float, t_hold: float
+) -> tuple[bool, dict]:
+    """Pre-flight DAC saturation/residual check before spending shots on a pulse profile."""
+    dh_lo, dh_hi = _tune_window(t_ramp=t_ramp, t_hold=t_hold)
+    line = (STATE_DATA["amplitudes"], STATE_DATA["taus_ns"])
+    # Larger delta_hold sits closer to sweet spot (smaller flux amplitude), so dh_hi is
+    # the least demanding point in the tuning window. If even dh_hi clips, skip immediately.
+    intended = intended_netzero(dh_hi, t_ramp=t_ramp, t_hold=t_hold)
+    raw_programmed = predistort(intended, line)
+    programmed = quantize_dac(raw_programmed)
+    diag_hi = waveform_diagnostics(intended, raw_programmed, programmed, line)
+    diag_hi["checked_dh"] = dh_hi
+    diag_hi["window"] = [dh_lo, dh_hi]
+    return bool(diag_hi["net_zero_satisfied"]), diag_hi
 
 
 def _find_odd_pi_bracket(rows: list[list[float]]) -> tuple[int | None, float]:
@@ -960,8 +1024,13 @@ def _find_odd_pi_bracket(rows: list[list[float]]) -> tuple[int | None, float]:
     return None, math.pi
 
 
-def stage_tune() -> dict:
-    dh_lo, dh_hi = _tune_window()
+def stage_tune(
+    t_ramp: float | None = None, t_hold: float | None = None
+) -> dict:
+    tr, th = _active_profile(t_ramp, t_hold)
+    STATE_DATA["t_ramp_ns"] = tr
+    STATE_DATA["t_hold_ns"] = th
+    dh_lo, dh_hi = _tune_window(t_ramp=tr, t_hold=th)
     grid = [round(float(x), 5) for x in np.linspace(dh_lo, dh_hi, TUNE_GRID)]
     rows = []
     previous = None
@@ -1054,6 +1123,8 @@ def stage_tune() -> dict:
     out = {
         "schema_version": SCHEMA_VERSION,
         "delta_hold": dh,
+        "t_ramp_ns": tr,
+        "t_hold_ns": th,
         "verify": checked,
         "phi_2q_tuned": float(mean_phi),
         "confirm_mean_err_rad": float(mean_err),
@@ -1064,8 +1135,15 @@ def stage_tune() -> dict:
     return out
 
 
-def stage_verify(delta_hold: float) -> dict:
-    intended = intended_netzero(delta_hold)
+def stage_verify(
+    delta_hold: float,
+    t_ramp: float | None = None,
+    t_hold: float | None = None,
+) -> dict:
+    tr, th = _active_profile(t_ramp, t_hold)
+    STATE_DATA["t_ramp_ns"] = tr
+    STATE_DATA["t_hold_ns"] = th
+    intended = intended_netzero(delta_hold, t_ramp=tr, t_hold=th)
     line = (STATE_DATA["amplitudes"], STATE_DATA["taus_ns"])
     raw_programmed = predistort(intended, line)
     programmed = quantize_dac(raw_programmed)
@@ -1073,10 +1151,14 @@ def stage_verify(delta_hold: float) -> dict:
     out = {
         "schema_version": SCHEMA_VERSION,
         "delta_hold": delta_hold,
+        "t_ramp_ns": tr,
+        "t_hold_ns": th,
         "gate_time_ns": len(intended) * DT,
     }
     out.update(diag)
-    out["fingerprint"] = _waveform_fingerprint(delta_hold, intended, programmed)
+    out["fingerprint"] = _waveform_fingerprint(
+        delta_hold, intended, programmed, t_ramp=tr, t_hold=th
+    )
 
     if not diag["net_zero_satisfied"]:
         raise RuntimeError(
@@ -1142,6 +1224,146 @@ def stage_verify(delta_hold: float) -> dict:
           f"phi_01 {out['phi_01']:+.4f}  phi_10 {out['phi_10']:+.4f}  "
           f"idle ZZ {out['idle_zz_khz']:.2f} kHz", flush=True)
     return out
+
+
+def _predict_two_level_cz(intended: np.ndarray, j_ghz: float) -> tuple[float, float]:
+    """Fast 2-level {|11>, |02>} predictor for selecting low-leakage fallback (t_ramp, t_hold)."""
+    cross = OMEGA_2 + float(STATE_DATA["alpha_2_mhz"]) * 1e-3
+    w1 = OMEGA_MAX * np.sqrt(np.abs(np.cos(np.pi * intended)))
+    deltas = w1 - cross
+    g = math.sqrt(2.0) * j_ghz
+    u00, u01, u10, u11 = 1.0 + 0.0j, 0.0j, 0.0j, 1.0 + 0.0j
+    for d in deltas:
+        d_f = float(d)
+        omega = math.hypot(0.5 * d_f, g)
+        ang = 2.0 * math.pi * omega * DT
+        c = math.cos(ang)
+        s = math.sin(ang) / omega if omega > 0.0 else 2.0 * math.pi * DT
+        ph = complex(math.cos(-math.pi * d_f * DT), math.sin(-math.pi * d_f * DT))
+        a00 = ph * complex(c, -0.5 * d_f * s)
+        a01 = ph * complex(0.0, -g * s)
+        a11 = ph * complex(c, 0.5 * d_f * s)
+        n00 = a00 * u00 + a01 * u10
+        n01 = a00 * u01 + a01 * u11
+        n10 = a01 * u00 + a11 * u10
+        n11 = a01 * u01 + a11 * u11
+        u00, u01, u10, u11 = n00, n01, n10, n11
+    leak11 = float(abs(u10) ** 2)
+    phi_dyn = -2.0 * math.pi * float(np.sum(deltas)) * DT
+    phi_2q = float(wrap(math.atan2(u00.imag, u00.real) - phi_dyn))
+    return phi_2q, leak11
+
+
+def _design_recovery_profiles(
+    ramps: tuple[float, ...] = (4.0, 6.0, 8.0, 12.0),
+) -> list[tuple[float, float]]:
+    """For each smoother ramp, choose a hold duration on the low-leakage net-zero contour."""
+    j_mhz = STATE_DATA.get("j_mhz", STATE_DATA.get("j_chevron_mhz"))
+    if j_mhz is None or "alpha_2_mhz" not in STATE_DATA:
+        return list(PULSE_PROFILES[1:])
+    j_ghz = float(j_mhz) * 1e-3
+    line = (STATE_DATA["amplitudes"], STATE_DATA["taus_ns"])
+    ranked: list[tuple[float, float, float]] = []
+    for tr in ramps:
+        best: tuple[float, float] | None = None
+        for th in np.arange(14.0, 42.0, 2.0):
+            th_f = float(th)
+            ok_hi, _ = profile_dac_feasible(tr, th_f)
+            if not ok_hi:
+                continue
+            dh_lo, dh_hi = _tune_window(t_ramp=tr, t_hold=th_f)
+            grid = np.linspace(dh_lo, dh_hi, 25)
+            prev_dh, prev_u = None, None
+            for dh in grid:
+                dh_f = float(dh)
+                phi, lk = _predict_two_level_cz(
+                    intended_netzero(dh_f, t_ramp=tr, t_hold=th_f), j_ghz
+                )
+                u = phi if prev_u is None else prev_u + wrap(phi - prev_u)
+                # Interpolate exact odd-pi root inside each bracket so leakage is judged at phi==pi.
+                if prev_u is not None:
+                    lo_u, hi_u = min(prev_u, u), max(prev_u, u)
+                    k_lo = math.ceil((lo_u / math.pi - 1.0) / 2.0)
+                    k_hi = math.floor((hi_u / math.pi - 1.0) / 2.0)
+                    if k_lo <= k_hi and abs(u - prev_u) > 1e-9:
+                        tgt = (2 * k_lo + 1) * math.pi
+                        frac = (tgt - prev_u) / (u - prev_u)
+                        dh_root = prev_dh + frac * (dh_f - prev_dh)
+                        intended_r = intended_netzero(dh_root, t_ramp=tr, t_hold=th_f)
+                        phi_r, lk_r = _predict_two_level_cz(intended_r, j_ghz)
+                        if abs(wrap(phi_r - math.pi)) <= 0.15:
+                            raw_r = predistort(intended_r, line)
+                            if float(np.max(np.abs(raw_r))) <= DAC_FULL_SCALE:
+                                if best is None or lk_r < best[0]:
+                                    best = (lk_r, th_f)
+                prev_dh, prev_u = dh_f, u
+        if best is not None:
+            ranked.append((best[0], tr, best[1]))
+    # Order by lowest predicted |11> leakage at phi == pi (tie-break by shorter ramp).
+    ranked.sort(key=lambda item: (item[0], item[1]))
+    designed = [(tr, th) for _lk, tr, th in ranked]
+    for pair in PULSE_PROFILES[1:]:
+        if pair not in designed:
+            designed.append(pair)
+    return designed
+
+
+def tune_and_verify_with_recovery(
+    profiles: tuple[tuple[float, float], ...] | None = None,
+) -> tuple[dict, dict]:
+    """Run tune + verify with automatic fallback across smoother/longer net-zero pulse profiles.
+
+    Tries nominal ``(T_RAMP, T_HOLD)`` first with zero overhead on standard devices.
+    If DAC pre-flight, tuning, or verification fails, dynamically designs smoother
+    low-leakage net-zero profiles using the measured ``(J, alpha_2, line)`` model,
+    then closes conditional phase and verifies all gates on live shot data.
+    """
+    attempts: list[dict] = []
+    explicit = profiles is not None
+    queue: list[tuple[float, float]] = list(profiles) if explicit else [(T_RAMP, T_HOLD)]
+    expanded = explicit
+
+    idx = 0
+    while idx < len(queue):
+        tr, th = queue[idx]
+        idx += 1
+        feasible, diag = profile_dac_feasible(tr, th)
+        if not feasible:
+            reason = (
+                f"DAC pre-flight failed (clipped={diag['dac_clipped_samples']}, "
+                f"peak={diag['dac_peak_raw']:.4f}, residual={diag['predistortion_residual']:.4f})"
+            )
+            attempts.append({"t_ramp_ns": tr, "t_hold_ns": th, "status": "skipped", "reason": reason})
+            print(f"  [recovery] skipping profile ramp={tr:.1f}ns hold={th:.1f}ns: {reason}", flush=True)
+            if not expanded:
+                queue.extend(_design_recovery_profiles())
+                expanded = True
+            continue
+        if len(attempts) > 0:
+            print(
+                f"  [recovery] trying smoother profile ramp={tr:.1f}ns hold={th:.1f}ns "
+                f"(gate {2 * (2 * tr + th):.1f}ns)",
+                flush=True,
+            )
+        try:
+            tune_out = stage_tune(t_ramp=tr, t_hold=th)
+            STATE_DATA["delta_hold"] = tune_out["delta_hold"]
+            verify_out = stage_verify(tune_out["delta_hold"], t_ramp=tr, t_hold=th)
+            attempts.append({"t_ramp_ns": tr, "t_hold_ns": th, "status": "verified"})
+            verify_out["recovery_attempts"] = attempts
+            save("verify.json", verify_out)
+            STATE_DATA["verify"] = verify_out
+            return tune_out, verify_out
+        except RuntimeError as exc:
+            attempts.append({"t_ramp_ns": tr, "t_hold_ns": th, "status": "failed", "reason": str(exc)})
+            print(f"  [recovery] profile ramp={tr:.1f}ns hold={th:.1f}ns rejected: {exc}", flush=True)
+            if not expanded:
+                queue.extend(_design_recovery_profiles())
+                expanded = True
+    summary = "; ".join(
+        f"(ramp={a['t_ramp_ns']}, hold={a['t_hold_ns']}): {a['reason']}" for a in attempts
+    )
+    raise RuntimeError(f"all {len(attempts)} net-zero pulse profiles failed recovery: {summary}")
 
 
 # -------------------------------------------------------------------- assembly
@@ -1349,9 +1571,16 @@ def main(argv: list[str] | None = None) -> int:
         _populate_idle(load("idle.json"))
         _populate_cryo(load("cryo.json"))
         _populate_chevron(load("chevron.json"))
-        STATE_DATA["delta_hold"] = load("tune.json")["delta_hold"]
+        tune = load("tune.json")
+        STATE_DATA["delta_hold"] = tune["delta_hold"]
+        STATE_DATA["t_ramp_ns"] = float(tune.get("t_ramp_ns", T_RAMP))
+        STATE_DATA["t_hold_ns"] = float(tune.get("t_hold_ns", T_HOLD))
         print("[6/6] verification", flush=True)
-        STATE_DATA["verify"] = stage_verify(STATE_DATA["delta_hold"])
+        STATE_DATA["verify"] = stage_verify(
+            STATE_DATA["delta_hold"],
+            t_ramp=STATE_DATA["t_ramp_ns"],
+            t_hold=STATE_DATA["t_hold_ns"],
+        )
         return 0
 
     if stage == "submit":
@@ -1359,7 +1588,10 @@ def main(argv: list[str] | None = None) -> int:
         _populate_cryo(load("cryo.json"))
         _populate_chevron(load("chevron.json"))
         STATE_DATA["j_mhz"] = _load_rabi_j()
-        STATE_DATA["delta_hold"] = load("tune.json")["delta_hold"]
+        tune = load("tune.json")
+        STATE_DATA["delta_hold"] = tune["delta_hold"]
+        STATE_DATA["t_ramp_ns"] = float(tune.get("t_ramp_ns", T_RAMP))
+        STATE_DATA["t_hold_ns"] = float(tune.get("t_hold_ns", T_HOLD))
         STATE_DATA["verify"] = load("verify.json")
         stage_submit()
         return 0
@@ -1373,10 +1605,10 @@ def main(argv: list[str] | None = None) -> int:
     _populate_chevron(stage_chevron())
     print("[4/6] avoided-crossing Rabi: J at the gate bias", flush=True)
     STATE_DATA["j_mhz"] = stage_rabi(STATE_DATA["crossing_flux"])["j_mhz"]
-    print("[5/6] conditional-phase loop: hold detuning", flush=True)
-    STATE_DATA["delta_hold"] = stage_tune()["delta_hold"]
-    print("[6/6] verification", flush=True)
-    STATE_DATA["verify"] = stage_verify(STATE_DATA["delta_hold"])
+    print("[5/6]-[6/6] conditional-phase tuning and verification (with adaptive pulse recovery)", flush=True)
+    tune_out, verify_out = tune_and_verify_with_recovery()
+    STATE_DATA["delta_hold"] = tune_out["delta_hold"]
+    STATE_DATA["verify"] = verify_out
     stage_submit()
     return 0
 

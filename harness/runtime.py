@@ -131,8 +131,8 @@ def main():
             "\n\nLocal scientific helper library available at `" + str(qlib_file) + "` "
             "(pure numpy/scipy; import via `sys.path.insert(0, " + json.dumps(str(harness_dir)) + "); import qlib`):\n"
             "- Conventions: big-endian `|q0 q1 ...>`, frequencies in GHz, times in ns, `U = exp(-i 2pi H t)`.\n"
-            "- Operators: `paulis()`, `boson_ops(dim)`, `transmon_hamiltonian(omega_ghz, alpha_ghz, dim=3)`, `kron_all(*ops)`, `embed_op(op, target, dims)`.\n"
-            "- Dynamics & fidelity: `propagate_pwc(h_list, dt, psi0=None)`, `propagate_lindblad_rk4(h_func, c_ops, rho0, t_grid)`, `state_fidelity(a, b)`, `process_fidelity_subspace(u_full, u_target, comp_indices)`.\n"
+            "- Operators (dense & sparse): `paulis()`, `boson_ops(dim)`, `transmon_hamiltonian(...)`, `kron_all`, `embed_op`, `sparse_paulis()`, `sparse_boson_ops(dim)`, `sparse_kron_all`, `sparse_embed_op`, `ground_state_sparse`.\n"
+            "- Dynamics, channels & fidelity: `propagate_pwc`, `propagate_sparse_pwc`, `propagate_lindblad_rk4`, `propagate_lindblad_adaptive(method='RK45'|'BDF')`, `state_fidelity`, `process_fidelity_subspace`, `kraus_to_choi`, `apply_choi`, `choi_to_ptm`, `process_fidelity_choi`, `reconstruct_choi_qpt`.\n"
             "- Fitting & budget: `ramsey_4proj_phase(...)`, `fit_with_uncertainty(resid_fn, x0, ...)`, `fit_damped_cosine(ts, ys)`, `bootstrap_ci(...)`, `remaining_budget_s()`, `benchmark_and_map(fn, items)`.\n"
         )
     solver = harness_dir / "cz_agent.py"

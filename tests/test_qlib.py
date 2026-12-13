@@ -343,3 +343,157 @@ def test_p1_regressions_dof_negative_ts_business_exc_and_rk4_stability():
         u_expm = expm(-1.0j * 2.0 * np.pi * h_m * dt_ns) @ u_expm
     assert np.max(np.abs(u_pwc - u_expm)) < 1e-13
 
+
+def test_sparse_operators_ground_state_and_pwc_evolution():
+    sp_p = qlib.sparse_paulis()
+    a_sp, adag_sp, n_sp = qlib.sparse_boson_ops(4)
+    a_dn, adag_dn, n_dn = qlib.boson_ops(4)
+    assert np.allclose(a_sp.toarray(), a_dn)
+    assert np.allclose(adag_sp.toarray(), adag_dn)
+    assert np.allclose(n_sp.toarray(), n_dn)
+
+    # 6-qubit transverse-field Ising model (dim = 64 -> exercises Lanczos eigsh path)
+    n_q = 6
+    dims = [2] * n_q
+    h_ising = sum(
+        -0.5 * (qlib.sparse_embed_op(sp_p["Z"], i, dims) @ qlib.sparse_embed_op(sp_p["Z"], i + 1, dims))
+        for i in range(n_q - 1)
+    ) + sum(-0.35 * qlib.sparse_embed_op(sp_p["X"], i, dims) for i in range(n_q))
+
+    evals_sp, evecs_sp = qlib.ground_state_sparse(h_ising, k=3, which="SA")
+    evals_dn, _ = np.linalg.eigh(h_ising.toarray())
+    assert np.allclose(evals_sp, evals_dn[:3], atol=1e-9)
+    # Verify eigenvector equation H|v> = E|v>
+    for j in range(3):
+        resid = h_ising @ evecs_sp[:, j] - evals_sp[j] * evecs_sp[:, j]
+        assert np.linalg.norm(resid) < 1e-9
+
+    # Small system dense fallback (dim = 4) and non-Hermitian rejection
+    h_small = qlib.sparse_kron_all(sp_p["Z"], sp_p["Z"]) + 0.2 * qlib.sparse_kron_all(sp_p["X"], sp_p["I"])
+    ev_s, _ = qlib.ground_state_sparse(h_small, k=2)
+    assert np.allclose(ev_s, np.linalg.eigvalsh(h_small.toarray())[:2], atol=1e-12)
+    with pytest.raises(ValueError, match="Hermitian"):
+        qlib.ground_state_sparse(sp_p["sm"], k=1)
+
+    # 5-qubit (dim=32) time-varying non-commuting sparse PWC evolution vs dense propagate_pwc
+    dims5 = [2] * 5
+    hx = sum(qlib.sparse_embed_op(sp_p["X"], i, dims5) for i in range(5))
+    hzz = sum(
+        qlib.sparse_embed_op(sp_p["Z"], i, dims5) @ qlib.sparse_embed_op(sp_p["Z"], i + 1, dims5)
+        for i in range(4)
+    )
+    h_slices_sp = [0.02 * math.cos(0.3 * k) * hx + 0.03 * math.sin(0.2 * k) * hzz for k in range(12)]
+    psi0 = np.zeros(32, dtype=np.complex128)
+    psi0[0] = 1.0
+    psi_sp = qlib.propagate_sparse_pwc(h_slices_sp, 0.4, psi0)
+    psi_dn = qlib.propagate_pwc([h.toarray() for h in h_slices_sp], 0.4, psi0)
+    assert np.allclose(psi_sp, psi_dn, atol=1e-11)
+
+    # 10-qubit (dim=1024) sparse evolution preserves norm cleanly without forming dense 1024x1024
+    dims10 = [2] * 10
+    h10 = 0.01 * qlib.sparse_embed_op(sp_p["X"], 0, dims10) + 0.02 * (
+        qlib.sparse_embed_op(sp_p["Z"], 0, dims10) @ qlib.sparse_embed_op(sp_p["Z"], 9, dims10)
+    )
+    psi10 = np.zeros(1024, dtype=np.complex128)
+    psi10[0] = 1.0
+    out10 = qlib.propagate_sparse_pwc([h10, h10], 0.5, psi10)
+    assert np.linalg.norm(out10) == pytest.approx(1.0, abs=1e-12)
+
+
+def test_propagate_lindblad_adaptive_stiff_bdf_and_time_dependent_rk45():
+    p = qlib.paulis()
+    # Stiff system where fixed-step RK4 on dt=1 ns explodes: BDF solves it accurately!
+    gamma = 50.0  # ns^-1
+    t_grid = np.array([0.0, 0.02, 0.1, 1.0, 5.0])
+    traj_bdf = qlib.propagate_lindblad_adaptive(
+        0.5 * p["Z"],
+        [math.sqrt(gamma) * p["sm"]],
+        np.array([0.0, 1.0], dtype=np.complex128),
+        t_grid,
+        method="BDF",
+        rtol=1e-8,
+        atol=1e-10,
+    )
+    p1_exact = np.exp(-gamma * t_grid)
+    assert np.allclose(np.real(traj_bdf[:, 1, 1]), p1_exact, atol=1e-6)
+    assert np.allclose(np.real(np.trace(traj_bdf, axis1=1, axis2=2)), 1.0, atol=1e-8)
+
+    # Time-dependent h_func(t) with RK45 agrees with fine-grid RK4
+    c_ops = [math.sqrt(1.0 / 35.0) * p["sm"], math.sqrt(1.0 / 90.0) * p["Z"]]
+    h_td = lambda t: 0.04 * math.cos(0.15 * t) * p["Z"] + 0.03 * math.sin(0.2 * t) * p["X"]
+    psi0 = np.array([math.cos(0.3), math.sin(0.3) * np.exp(0.4j)], dtype=np.complex128)
+    t_fine = np.linspace(0.0, 10.0, 201)
+    traj_rk4 = qlib.propagate_lindblad_rk4(h_td, c_ops, psi0, t_fine)
+    traj_rk45 = qlib.propagate_lindblad_adaptive(h_td, c_ops, psi0, t_fine, method="RK45", rtol=1e-8, atol=1e-10)
+    assert np.max(np.abs(traj_rk4 - traj_rk45)) < 1e-6
+
+
+def test_choi_ptm_process_fidelity_and_qpt_cptp_reconstruction():
+    p = qlib.paulis()
+
+    # 1) Depolarizing channel E(rho) = (1 - p_err) rho + p_err * I/2
+    p_err = 0.12
+    kraus_dep = [
+        math.sqrt(1.0 - 0.75 * p_err) * p["I"],
+        math.sqrt(0.25 * p_err) * p["X"],
+        math.sqrt(0.25 * p_err) * p["Y"],
+        math.sqrt(0.25 * p_err) * p["Z"],
+    ]
+    choi_dep = qlib.kraus_to_choi(kraus_dep)
+    rho_test = np.array([[0.7, 0.2 - 0.15j], [0.2 + 0.15j, 0.3]], dtype=np.complex128)
+    out_choi = qlib.apply_choi(choi_dep, rho_test)
+    out_kraus = sum(k @ rho_test @ k.conj().T for k in kraus_dep)
+    assert np.allclose(out_choi, out_kraus, atol=1e-13)
+
+    f_ent, f_avg = qlib.process_fidelity_choi(choi_dep, p["I"])
+    assert f_ent == pytest.approx(1.0 - 0.75 * p_err, abs=1e-12)
+    assert f_avg == pytest.approx(1.0 - 0.5 * p_err, abs=1e-12)
+
+    ptm_dep = qlib.choi_to_ptm(choi_dep)
+    assert np.allclose(ptm_dep, np.diag([1.0, 1.0 - p_err, 1.0 - p_err, 1.0 - p_err]), atol=1e-12)
+
+    # 2) PTM composition identity R(E2 o E1) == R(E2) @ R(E1) with amplitude damping + Rx rotation
+    theta = 0.7
+    u_rx = math.cos(theta / 2.0) * p["I"] - 1.0j * math.sin(theta / 2.0) * p["X"]
+    gamma = 0.15
+    k_ad = [
+        np.array([[1.0, 0.0], [0.0, math.sqrt(1.0 - gamma)]], dtype=np.complex128),
+        np.array([[0.0, math.sqrt(gamma)], [0.0, 0.0]], dtype=np.complex128),
+    ]
+    choi_rx = qlib.kraus_to_choi([u_rx])
+    choi_ad = qlib.kraus_to_choi(k_ad)
+    choi_comp = qlib.kraus_to_choi([k @ u_rx for k in k_ad])
+    assert np.allclose(
+        qlib.choi_to_ptm(choi_comp),
+        qlib.choi_to_ptm(choi_ad) @ qlib.choi_to_ptm(choi_rx),
+        atol=1e-12,
+    )
+
+    # 3) QPT reconstruction on 6 Pauli eigenstates with synthetic noise + Dykstra CPTP projection
+    probes = [
+        np.array([1.0, 0.0], dtype=np.complex128),
+        np.array([0.0, 1.0], dtype=np.complex128),
+        np.array([1.0, 1.0], dtype=np.complex128) / math.sqrt(2.0),
+        np.array([1.0, -1.0], dtype=np.complex128) / math.sqrt(2.0),
+        np.array([1.0, 1.0j], dtype=np.complex128) / math.sqrt(2.0),
+        np.array([1.0, -1.0j], dtype=np.complex128) / math.sqrt(2.0),
+    ]
+    rng = np.random.default_rng(2026)
+    noisy_outs = []
+    for psi in probes:
+        clean = qlib.apply_choi(choi_comp, psi)
+        noise = rng.normal(0.0, 0.008, size=(2, 2)) + 1.0j * rng.normal(0.0, 0.008, size=(2, 2))
+        noise = 0.5 * (noise + noise.conj().T)
+        noisy_outs.append(clean + noise)
+
+    qpt = qlib.reconstruct_choi_qpt(probes, noisy_outs, project_cptp=True)
+    assert qpt["cp_min_eig"] >= -1e-10
+    assert qpt["tp_err"] < 1e-7
+    f_rec, _ = qlib.process_fidelity_choi(qpt["choi"], choi_comp)
+    assert f_rec > 0.995
+
+    # Rank-deficient probe set must be rejected
+    with pytest.raises(ValueError, match="rank-deficient"):
+        qlib.reconstruct_choi_qpt([probes[0]] * 4, noisy_outs[:4])
+
+
